@@ -1,0 +1,69 @@
+# ============================================================
+# 破相 PoXiang · .gitignore
+# 原则：密钥零入库、大文件零入库、本地环境零入库
+# ============================================================
+
+# ---- 密钥 / 环境变量（严禁入库）----
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*.p12
+*.pfx
+secrets.toml
+.streamlit/secrets.toml
+config.secret.*
+*credentials*.json
+*service-account*.json
+
+# ---- Python 运行环境 ----
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+build/
+dist/
+
+# ---- 本地向量库 / 缓存（ChromaDB 等）----
+chroma_db/
+chromadb/
+.vector_store/
+cache/
+
+# ---- 音视频检材（体积大，绝不入库）----
+*.mp4
+*.avi
+*.mov
+*.mkv
+*.webm
+*.flv
+*.wmv
+*.wav
+*.mp3
+*.m4a
+uploads/
+evidence/
+evidence_store/
+
+# ---- 生成的举证报告（含模拟证据，绝不入库）----
+*.pdf
+
+# ---- 智能体过程产物 ----
+.agent-runs/
+.workbuddy/
+
+# ---- 日志 / 编辑器 / 系统 ----
+*.log
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini

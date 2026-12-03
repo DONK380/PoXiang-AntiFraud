@@ -1,0 +1,1313 @@
+"""破相 PoXiang · AIGC 反诈防御系统（v0.1-sim，单文件 Streamlit 应用）。
+
+三个模块：
+  01 活体与物理破防鉴伪  —— rPPG 生物信号频谱对比 + 主动破防指令
+  02 AI 蜜罐反制周旋      —— AI 替身接管通话，套取收款账号
+  03 司法级举证报告      —— reportlab 生成带页码 / 哈希指纹的 PDF
+
+全部数据为本地模拟数据，不联网、不需要任何 API Key。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import random
+from datetime import datetime, timedelta, timezone
+
+import numpy as np
+import plotly.graph_objects as go
+import streamlit as st
+
+try:  # reportlab 属于可选重依赖，导入失败时页面仍需可用
+    from reportlab.lib import colors as rl_colors
+    from reportlab.lib.enums import TA_RIGHT
+    from reportlab.lib.pagesizes import A4
+    from reportlab.lib.styles import ParagraphStyle
+    from reportlab.pdfbase import pdfmetrics
+    from reportlab.pdfbase.cidfonts import UnicodeCIDFont
+    from reportlab.pdfgen import canvas as rl_canvas
+    from reportlab.platypus import (
+        CondPageBreak,
+        HRFlowable,
+        KeepTogether,
+        Paragraph,
+        SimpleDocTemplate,
+        Spacer,
+        Table,
+        TableStyle,
+    )
+
+    REPORTLAB_AVAILABLE = True
+except Exception:  # pragma: no cover - 仅依赖缺失时触发
+    REPORTLAB_AVAILABLE = False
+
+# ---------------------------------------------------------------------------
+# 常量（模块级只放配置与常量）
+# ---------------------------------------------------------------------------
+
+CJK_FONT = "STSong-Light"
+TZ8 = timezone(timedelta(hours=8))
+
+CYAN = "#00E5FF"
+MAGENTA = "#FF2E63"
+
+# 活体鉴伪模拟参数
+RPPG_FS = 30.0          # 采样率 Hz
+RPPG_DURATION = 12.0    # 时长 s
+FAKE_PHASE = 5.13       # 伪造曲线相位偏移；使真实 np.corrcoef 结果稳定落在 0.31（≈0.3096）
+RPPG_HR = 72            # 估算心率 BPM
+SYNTH_SCORE = 87        # 合成信号嫌疑 %
+
+# 蜜罐情报常量
+INTEL_CARD_NO = "6222 0202 0011 8899 356"
+INTEL_CARD_HOLDER = "陈某某"
+INTEL_BANK = "XX 银行 XX 支行"
+RISK_SCORE = 96
+HONEYPOT_DURATION = "03:42"
+EVIDENCE_SHA = "9f2c7d1a4b8e0356c9f1a72d4e6b80c3d5f7a9e2b4c6d8f0a1b3c5d7e9f2a4b6"
+
+# 8 条蜜罐脚本：骗子 4 条 / AI 替身 4 条
+HONEYPOT_SCRIPT = [
+    {
+        "role": "scam",
+        "time": "14:02:11",
+        "text": "喂？是王女士本人吗？这里是市公安局经侦支队。我们查到你的身份证被人冒用，在异地开立了一个涉案账户，需要你配合做资金核查。",
+    },
+    {
+        "role": "ai",
+        "time": "14:02:26",
+        "text": "啊……警察同志您好。我没有办过那张卡呀，身份证一直在我身边的。那我现在应该怎么办？我有点慌。",
+    },
+    {
+        "role": "scam",
+        "time": "14:02:52",
+        "text": "不要紧张，配合我们核查就行。你现在把卡里的钱转到一个安全账户，核查完 24 小时内原路退回。你卡里大概有多少钱？",
+    },
+    {
+        "role": "ai",
+        "time": "14:03:10",
+        "text": "好的好的。那我转过去需要用哪个账户呢？我这边信号不太好，您能把收款卡号报给我吗？我怕转错了更麻烦。",
+    },
+    {
+        "role": "scam",
+        "time": "14:03:33",
+        "text": "记一下：卡号 6222 0202 0011 8899 356，户名陈某某，开户行 XX 银行 XX 支行。转完把回单截图发我，这事不要跟任何人说。",
+    },
+    {
+        "role": "ai",
+        "time": "14:03:58",
+        "text": "6222 0202 0011 8899 356……我念一遍您听听对不对。对了，户名是耳东陈吗？我手机银行要填开户行的，您再说一遍全称好吗？",
+    },
+    {
+        "role": "scam",
+        "time": "14:04:20",
+        "text": "对，耳东陈。XX 银行 XX 支行。快点，核查窗口只有 30 分钟，超时系统会冻结你名下所有账户。你打开屏幕共享，我远程指导你。",
+    },
+    {
+        "role": "ai",
+        "time": "14:04:41",
+        "text": "明白了，我这就去手机银行操作。不过我这边有转账限额，可能得分两笔。您先别挂，我操作完马上把回单发给您。",
+    },
+]
+
+# 握手话术：输入关键词 → 预置回复
+CHAT_REPLIES = [
+    (("卡号", "账号", "卡"), "我这边信号断断续续的，您能把卡号再念一遍吗？我怕记错一位就转到别人账上了。"),
+    (("安全账户", "转账", "汇款", "转了"), "那我转过去之后怎么确认到账呢？万一没到账，我找谁说去呀。"),
+    (("屏幕共享", "共享", "远程"), "屏幕共享我这边不太会弄，能不能先加个微信？我把回单截图发给您更方便。"),
+    (("密码", "验证码"), "验证码我这边没收到呀，是不是运营商的问题？您再说一遍要发到哪个手机号？"),
+]
+CHAT_DEFAULT = "嗯嗯，我记下来了。不过您刚说的我有点没听清，能再说一遍吗？我这边信号一直不太好。"
+
+
+# ---------------------------------------------------------------------------
+# 样式
+# ---------------------------------------------------------------------------
+
+
+def inject_css() -> None:
+    """注入暗黑科技风样式（深空底 + 网格 + 青/品红辉光 + 扫描光线）。"""
+    st.markdown(
+        """
+<style>
+:root{
+  --px-cyan:#00E5FF;
+  --px-magenta:#FF2E63;
+  --px-text:#E6F1FF;
+  --px-dim:#8FA6BF;
+  --px-line:rgba(0,229,255,.18);
+  --px-mono:ui-monospace,"SFMono-Regular","JetBrains Mono","Cascadia Mono",Consolas,"Courier New",monospace;
+}
+@keyframes px-scan{0%{background-position:-45% 0}100%{background-position:145% 0}}
+@keyframes px-pulse{0%,100%{opacity:.35;transform:scale(.85)}50%{opacity:1;transform:scale(1.1)}}
+@keyframes px-rise{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}
+
+html,body{background-color:#05080F;}
+.stApp{
+  color:var(--px-text);
+  background-color:#05080F;
+  background-image:
+    radial-gradient(1200px 620px at 12% -12%, rgba(0,229,255,.12), transparent 62%),
+    radial-gradient(900px 520px at 96% -6%, rgba(255,46,99,.10), transparent 60%),
+    linear-gradient(rgba(255,255,255,.026) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(255,255,255,.026) 1px, transparent 1px);
+  background-size:auto,auto,44px 44px,44px 44px;
+  background-attachment:fixed;
+}
+.stApp::before{
+  content:"";position:fixed;top:0;left:0;width:100%;height:2px;pointer-events:none;z-index:99999;
+  background-image:linear-gradient(90deg,rgba(0,229,255,0),rgba(0,229,255,.9),rgba(255,46,99,.85),rgba(0,229,255,0));
+  background-size:42% 100%;background-repeat:no-repeat;animation:px-scan 5.5s linear infinite;
+}
+header[data-testid="stHeader"]{background:transparent;}
+#MainMenu,footer{visibility:hidden;}
+[data-testid="stToolbar"],.stAppToolbar{display:none!important;}
+.block-container{padding-top:1.1rem;padding-bottom:3rem;max-width:1400px;}
+.stApp p,.stApp li,.stApp span,.stApp div{color:inherit;}
+
+/* ---- 通用卡片 ---- */
+.px-card{
+  border:1px solid var(--px-line);
+  background:linear-gradient(160deg,#0B1420,#070C15);
+  border-radius:14px;
+  padding:16px 18px;
+  box-shadow:0 0 0 1px rgba(0,229,255,.03) inset, 0 18px 40px rgba(0,0,0,.35);
+  animation:px-rise .4s ease both;
+}
+.px-card-title{font-size:13px;letter-spacing:.14em;color:var(--px-dim);text-transform:uppercase;margin-bottom:10px;}
+.px-num{font-family:var(--px-mono);font-variant-numeric:tabular-nums;}
+
+/* ---- Hero ---- */
+.px-hero{
+  display:flex;justify-content:space-between;align-items:flex-end;gap:24px;flex-wrap:wrap;
+  border:1px solid var(--px-line);border-radius:18px;padding:26px 28px;margin-bottom:18px;
+  background:linear-gradient(140deg,rgba(11,20,32,.94),rgba(7,12,21,.86));
+  box-shadow:0 24px 60px rgba(0,0,0,.45), 0 0 42px rgba(0,229,255,.06) inset;
+  position:relative;overflow:hidden;
+}
+.px-hero::after{
+  content:"";position:absolute;right:-90px;top:-90px;width:280px;height:280px;border-radius:50%;
+  background:radial-gradient(circle,rgba(255,46,99,.20),transparent 65%);pointer-events:none;
+}
+.px-title{
+  font-size:2.55rem;line-height:1.1;margin:0 0 6px;font-weight:800;letter-spacing:.02em;
+  background:linear-gradient(92deg,#E6F1FF 0%,#7FEBFF 34%,#00E5FF 58%,#FF2E63 100%);
+  -webkit-background-clip:text;background-clip:text;color:transparent;-webkit-text-fill-color:transparent;
+  filter:drop-shadow(0 0 22px rgba(0,229,255,.25));
+}
+.px-sub{font-size:14px;color:var(--px-dim);letter-spacing:.08em;margin-bottom:14px;}
+.px-pills{display:flex;gap:8px;flex-wrap:wrap;}
+.px-pill{
+  display:inline-flex;align-items:center;gap:6px;font-size:11.5px;letter-spacing:.06em;
+  padding:5px 11px;border-radius:999px;color:#BFE9F5;
+  border:1px solid rgba(0,229,255,.26);background:rgba(0,229,255,.07);
+}
+.px-pill.magenta{border-color:rgba(255,46,99,.34);background:rgba(255,46,99,.08);color:#FFC2D1;}
+.px-dot{
+  width:6px;height:6px;border-radius:50%;background:var(--px-cyan);display:inline-block;
+  box-shadow:0 0 10px var(--px-cyan);animation:px-pulse 2s ease-in-out infinite;
+}
+.px-hero-code{font-family:var(--px-mono);font-size:11px;letter-spacing:.16em;color:#5F7A93;text-align:right;}
+.px-hero-note{font-family:var(--px-mono);font-size:11px;color:#3E5468;text-align:right;margin-top:4px;}
+
+/* ---- 模块代号 ---- */
+.px-module{font-family:var(--px-mono);font-size:11px;letter-spacing:.22em;color:#4E6A80;margin:2px 0 12px;}
+.px-module b{color:var(--px-cyan);font-weight:600;}
+
+/* ---- Tabs ---- */
+.stTabs [data-baseweb="tab-list"]{gap:6px;border-bottom:1px solid rgba(0,229,255,.14);background:transparent;}
+.stTabs [data-baseweb="tab"]{
+  background:transparent;color:#8FA6BF;font-weight:600;font-size:14px;letter-spacing:.02em;
+  padding:10px 18px;border-radius:10px 10px 0 0;transition:color .2s ease,background .2s ease;
+}
+.stTabs [data-baseweb="tab"]:hover{color:#CFEFFF;background:rgba(0,229,255,.05);}
+.stTabs [aria-selected="true"]{
+  color:var(--px-cyan)!important;
+  background:linear-gradient(180deg,rgba(0,229,255,.12),rgba(0,229,255,0));
+  box-shadow:inset 0 -2px 0 var(--px-cyan),0 0 20px rgba(0,229,255,.22);
+}
+.stTabs [data-baseweb="tab-highlight"]{background-color:transparent;}
+.stTabs [data-baseweb="tab-border"]{background:transparent;}
+.stTabs [data-baseweb="tab-panel"]{padding-top:14px;}
+
+/* ---- 按钮 ---- */
+.stButton>button{
+  border-radius:10px;font-weight:600;letter-spacing:.04em;
+  border:1px solid rgba(0,229,255,.34);color:#DCF6FF;
+  background:linear-gradient(135deg,rgba(0,229,255,.14),rgba(0,229,255,.03));
+  transition:box-shadow .2s ease,border-color .2s ease,transform .2s ease;
+}
+.stButton>button:hover{border-color:var(--px-cyan);box-shadow:0 0 20px rgba(0,229,255,.35);transform:translateY(-1px);}
+.stButton>button:focus:not(:active){border-color:var(--px-cyan);color:#EAFBFF;}
+.stButton>button[kind="primary"],.stButton>button[data-testid="stBaseButton-primary"]{
+  background:linear-gradient(135deg,#00E5FF,#0A84FF);color:#02121A;border:none;
+  box-shadow:0 10px 26px rgba(0,229,255,.28);
+}
+.stDownloadButton>button{
+  border-radius:10px;border:1px solid rgba(0,229,255,.4);color:#DCF6FF;font-weight:600;
+  background:linear-gradient(135deg,rgba(0,229,255,.16),rgba(0,229,255,.04));
+}
+.stDownloadButton>button:hover{border-color:var(--px-cyan);box-shadow:0 0 20px rgba(0,229,255,.32);}
+
+/* ---- 上传器 ---- */
+[data-testid="stFileUploaderDropzone"]{
+  background:rgba(11,20,32,.55);border:1px dashed rgba(0,229,255,.30);border-radius:14px;
+  transition:border-color .2s ease,box-shadow .2s ease;
+}
+[data-testid="stFileUploaderDropzone"]:hover{border-color:var(--px-cyan);box-shadow:0 0 22px rgba(0,229,255,.16);}
+[data-testid="stFileUploaderDropzone"] small{color:#7E94A8;}
+
+/* ---- 虚线占位框 ---- */
+.px-dropzone{
+  border:1.5px dashed rgba(0,229,255,.30);border-radius:14px;padding:34px 20px;text-align:center;
+  background:radial-gradient(circle at 50% 0%,rgba(0,229,255,.06),transparent 60%);
+  color:#7E94A8;font-size:13.5px;line-height:1.7;
+}
+.px-dropzone .px-drop-icon{font-size:30px;display:block;margin-bottom:8px;opacity:.85;}
+.px-dropzone b{color:#BFE9F5;font-weight:600;}
+.px-demo-tag{display:block;margin-top:10px;font-size:11px;letter-spacing:.08em;color:#FFB3C6;}
+
+/* ---- 指标卡 ---- */
+.px-metric{
+  border:1px solid var(--px-line);border-radius:12px;padding:14px 16px;
+  background:linear-gradient(160deg,#0B1420,#070C15);height:100%;
+}
+.px-metric-label{font-size:11px;letter-spacing:.12em;color:#7E94A8;text-transform:uppercase;}
+.px-metric-value{font-family:var(--px-mono);font-size:26px;font-weight:700;color:var(--px-cyan);line-height:1.3;
+  text-shadow:0 0 18px rgba(0,229,255,.45);}
+.px-metric-value.magenta{color:var(--px-magenta);text-shadow:0 0 18px rgba(255,46,99,.45);}
+.px-metric-hint{font-size:11px;color:#5F7A93;margin-top:2px;}
+
+/* ---- 结论条 ---- */
+.px-verdict{
+  margin-top:14px;border-radius:12px;padding:13px 16px;font-size:13.5px;line-height:1.6;
+  border:1px solid rgba(255,46,99,.34);border-left:3px solid var(--px-magenta);
+  background:linear-gradient(90deg,rgba(255,46,99,.12),rgba(255,46,99,.02));
+  color:#FFD6DF;
+}
+.px-verdict b{color:#FFFFFF;letter-spacing:.02em;}
+.px-verdict span{color:#FF9FB4;font-size:12.5px;display:block;margin-top:4px;}
+
+/* ---- 破防指令卡 ---- */
+.px-attack{
+  position:relative;border:1px solid var(--px-line);border-radius:14px;padding:16px;height:100%;
+  background:linear-gradient(160deg,#0B1420,#070C15);
+  transition:transform .22s ease,border-color .22s ease,box-shadow .22s ease;
+}
+.px-attack:hover{transform:translateY(-4px);border-color:rgba(0,229,255,.55);box-shadow:0 14px 34px rgba(0,229,255,.14);}
+.px-attack-top{display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;}
+.px-attack-no{font-family:var(--px-mono);font-size:12px;letter-spacing:.14em;color:var(--px-cyan);}
+.px-tag-wait{
+  font-size:10.5px;letter-spacing:.08em;color:#FFB3C6;border:1px solid rgba(255,46,99,.35);
+  background:rgba(255,46,99,.08);border-radius:999px;padding:2px 8px;
+}
+.px-attack-title{font-size:16px;font-weight:700;color:#EAF7FF;margin-bottom:8px;}
+.px-attack-cmd{font-size:12.5px;color:#A9C2D6;line-height:1.65;min-height:52px;}
+.px-attack-point{font-size:11.5px;color:#FF7D97;line-height:1.55;margin-top:8px;border-top:1px dashed rgba(255,46,99,.22);padding-top:8px;}
+
+/* ---- 流水线 ---- */
+.px-pipe{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;}
+.px-pipe-step{
+  border:1px solid rgba(0,229,255,.14);border-radius:12px;padding:14px;
+  background:rgba(11,20,32,.55);position:relative;
+}
+.px-pipe-step.active{border-color:rgba(255,46,99,.45);box-shadow:inset 0 0 0 1px rgba(255,46,99,.14),0 0 22px rgba(255,46,99,.10);}
+.px-pipe-idx{font-family:var(--px-mono);font-size:10.5px;letter-spacing:.16em;color:#4E6A80;}
+.px-pipe-name{font-size:13.5px;color:#DCE9F5;margin:6px 0 6px;font-weight:600;}
+.px-pipe-state{font-size:11px;letter-spacing:.08em;color:#4ED6A8;}
+.px-pipe-step.active .px-pipe-state{color:#FF7D97;}
+.px-pipe-bar{height:3px;border-radius:2px;margin-top:10px;background:rgba(0,229,255,.55);box-shadow:0 0 12px rgba(0,229,255,.5);}
+.px-pipe-step.active .px-pipe-bar{background:rgba(255,46,99,.65);box-shadow:0 0 12px rgba(255,46,99,.5);}
+
+/* ---- 蜜罐说明条 ---- */
+.px-banner{
+  border:1px solid rgba(255,46,99,.28);border-left:3px solid var(--px-magenta);border-radius:12px;
+  padding:13px 16px;font-size:13px;color:#C9DCEA;line-height:1.65;
+  background:linear-gradient(90deg,rgba(255,46,99,.10),rgba(11,20,32,.35));
+}
+.px-banner b{font-family:var(--px-mono);letter-spacing:.14em;color:#FF9FB4;font-size:11.5px;display:block;margin-bottom:4px;}
+
+/* ---- 聊天气泡 ---- */
+.px-chat{
+  border:1px solid var(--px-line);border-radius:14px;padding:14px 16px;min-height:420px;
+  background:linear-gradient(180deg,rgba(11,20,32,.75),rgba(7,12,21,.6));
+}
+.px-msg{display:flex;gap:10px;margin:12px 0;animation:px-rise .35s ease both;}
+.px-msg.right{flex-direction:row-reverse;}
+.px-avatar{
+  flex:0 0 34px;width:34px;height:34px;border-radius:10px;display:flex;align-items:center;justify-content:center;
+  font-size:16px;background:#0B1420;
+}
+.px-avatar.scam{border:1px solid rgba(255,46,99,.55);box-shadow:0 0 14px rgba(255,46,99,.22);}
+.px-avatar.ai{border:1px solid rgba(0,229,255,.55);box-shadow:0 0 14px rgba(0,229,255,.22);}
+.px-bubble-wrap{max-width:78%;}
+.px-msg.right .px-bubble-wrap{text-align:right;}
+.px-name{font-size:11px;letter-spacing:.05em;color:#7E94A8;margin-bottom:4px;}
+.px-msg.right .px-name{color:#6FC7DD;}
+.px-bubble{
+  display:inline-block;text-align:left;border-radius:12px;padding:10px 13px;font-size:13.5px;line-height:1.6;
+  color:#DCE9F5;background:linear-gradient(160deg,#0B1420,#070C15);border:1px solid rgba(0,229,255,.16);
+}
+.px-msg.left .px-bubble{border-left:2px solid rgba(255,46,99,.65);}
+.px-msg.right .px-bubble{border-right:2px solid rgba(0,229,255,.65);background:linear-gradient(160deg,rgba(0,229,255,.08),rgba(7,12,21,.9));}
+.px-time{font-family:var(--px-mono);font-size:10.5px;color:#5B7186;margin-top:4px;}
+
+/* ---- 情报面板 ---- */
+.px-intel{border:1px solid rgba(255,46,99,.26);border-radius:14px;padding:16px;background:linear-gradient(160deg,#0F1119,#070C15);}
+.px-intel-label{font-family:var(--px-mono);font-size:11px;letter-spacing:.18em;color:#7E94A8;margin-top:12px;}
+.px-intel-label:first-child{margin-top:0;}
+.px-intel-card{
+  font-family:var(--px-mono);font-size:17px;letter-spacing:.06em;color:var(--px-cyan);
+  text-shadow:0 0 16px rgba(0,229,255,.55);margin-top:3px;word-break:break-all;
+}
+.px-intel-value{font-size:13.5px;color:#DCE9F5;margin-top:3px;}
+.px-chips{display:flex;gap:6px;flex-wrap:wrap;margin-top:6px;}
+.px-chip{font-size:11px;color:#FFB3C6;border:1px solid rgba(255,46,99,.32);background:rgba(255,46,99,.08);border-radius:999px;padding:2px 9px;}
+.px-risk{height:8px;border-radius:999px;background:rgba(255,255,255,.07);margin-top:8px;overflow:hidden;}
+.px-risk-fill{height:100%;border-radius:999px;background:linear-gradient(90deg,#FF2E63,#FF7D97);box-shadow:0 0 14px rgba(255,46,99,.6);}
+.px-badge{
+  display:inline-block;margin-top:14px;font-size:11.5px;letter-spacing:.06em;color:#7BFFD0;
+  border:1px solid rgba(78,214,168,.4);background:rgba(78,214,168,.08);border-radius:8px;padding:5px 10px;
+}
+.px-hash{font-family:var(--px-mono);font-size:10.5px;color:#5B7186;margin-top:6px;word-break:break-all;}
+.px-mini{border:1px solid var(--px-line);border-radius:12px;padding:12px;background:rgba(11,20,32,.6);text-align:center;}
+.px-mini-v{font-family:var(--px-mono);font-size:16px;color:var(--px-cyan);font-weight:700;}
+.px-mini-k{font-size:10.5px;letter-spacing:.08em;color:#7E94A8;margin-top:3px;}
+
+/* ---- 举证模块 ---- */
+.px-ok{
+  border:1px solid rgba(78,214,168,.35);border-left:3px solid #4ED6A8;border-radius:12px;
+  padding:12px 16px;font-size:13px;color:#B8FFE4;background:rgba(78,214,168,.07);
+}
+.px-skeleton{
+  border:1px dashed rgba(0,229,255,.22);border-radius:14px;padding:20px;
+  background:rgba(11,20,32,.4);color:#5F7A93;font-size:12.5px;line-height:1.9;
+}
+.px-skeleton .sk-line{height:9px;border-radius:5px;background:linear-gradient(90deg,rgba(0,229,255,.14),rgba(0,229,255,.04));margin:9px 0;}
+.px-evi-table{width:100%;border-collapse:collapse;font-size:12.5px;}
+.px-evi-table th{
+  text-align:left;font-weight:600;color:#7FE9FB;font-size:11px;letter-spacing:.10em;
+  border-bottom:1px solid rgba(0,229,255,.22);padding:9px 10px;background:rgba(0,229,255,.05);
+}
+.px-evi-table td{border-bottom:1px solid rgba(255,255,255,.06);padding:9px 10px;color:#C9DCEA;}
+.px-evi-table td.mono{font-family:var(--px-mono);color:#8FE7F5;}
+.px-evi-table td.ok{color:#7BFFD0;}
+
+/* ---- 输入框 ---- */
+[data-testid="stChatInput"] textarea,[data-testid="stChatInputTextArea"]{
+  background:rgba(11,20,32,.85)!important;color:#E6F1FF!important;border-radius:12px!important;
+}
+[data-testid="stChatInput"]{border:1px solid rgba(0,229,255,.26);border-radius:14px;background:rgba(11,20,32,.7);}
+.stTextInput>div>div>input{background:rgba(11,20,32,.85);color:#E6F1FF;border:1px solid rgba(0,229,255,.24);border-radius:10px;}
+.stTextInput label{color:#7E94A8;}
+
+/* ---- 响应式 ---- */
+@media (max-width:1100px){
+  .px-title{font-size:2rem;}
+  .px-pipe{grid-template-columns:repeat(2,1fr);}
+}
+</style>
+""",
+        unsafe_allow_html=True,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 数据与工具
+# ---------------------------------------------------------------------------
+
+
+def compute_rppg() -> dict:
+    """生成 rPPG 波形模拟数据（固定随机种子，保证每次渲染一致）。"""
+    np.random.seed(42)
+    t = np.arange(0.0, RPPG_DURATION, 1.0 / RPPG_FS)
+
+    # 真人：1.15Hz 心率基频 + 谐波 + 0.28Hz 呼吸调制 + 相位抖动 + 基线漂移 + 高频噪声
+    heart = np.sin(2 * np.pi * 1.15 * t + 0.25 * np.sin(2 * np.pi * 0.13 * t))
+    heart += 0.35 * np.sin(2 * np.pi * 2.30 * t + 0.6)
+    heart += 0.15 * np.sin(2 * np.pi * 3.45 * t + 1.1)
+    respiration = 0.45 * np.sin(2 * np.pi * 0.28 * t + 0.8)
+    drift = 0.12 * np.sin(2 * np.pi * 0.045 * t)
+    noise = 0.06 * np.random.randn(t.size)
+    real = heart + respiration + drift + noise
+    real = real / np.max(np.abs(real))
+
+    # 伪造：固定 1.20Hz 纯正弦，无呼吸调制、几乎无相位抖动、噪声极低
+    fake = np.sin(2 * np.pi * 1.20 * t + FAKE_PHASE) + 0.02 * np.random.randn(t.size)
+    fake = 0.92 * fake / np.max(np.abs(fake))
+
+    corr = float(np.corrcoef(real, fake)[0, 1])
+    return {"t": t, "real": real, "fake": fake, "corr": corr}
+
+
+def build_rppg_figure(data: dict) -> go.Figure:
+    fig = go.Figure()
+    fig.add_trace(
+        go.Scatter(
+            x=data["t"],
+            y=data["real"],
+            name="真人活体（rPPG 提取）",
+            mode="lines",
+            line=dict(color=CYAN, width=2.2),
+            fill="tozeroy",
+            fillcolor="rgba(0,229,255,0.10)",
+        )
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=data["t"],
+            y=data["fake"],
+            name="合成伪造（无呼吸调制）",
+            mode="lines",
+            line=dict(color=MAGENTA, width=1.8, dash="dash"),
+        )
+    )
+    fig.update_layout(
+        template="plotly_dark",
+        paper_bgcolor="rgba(0,0,0,0)",
+        plot_bgcolor="rgba(0,0,0,0)",
+        margin=dict(l=10, r=10, t=30, b=10),
+        height=340,
+        legend=dict(orientation="h", y=1.14, x=0, bgcolor="rgba(0,0,0,0)", font=dict(size=11)),
+        font=dict(color="#A9C2D6", size=11),
+        hovermode="x unified",
+    )
+    fig.update_xaxes(
+        title=dict(text="时间 (s)", font=dict(size=11)),
+        gridcolor="rgba(255,255,255,0.06)",
+        zeroline=False,
+        linecolor="rgba(255,255,255,0.10)",
+    )
+    fig.update_yaxes(
+        title=dict(text="归一化幅值", font=dict(size=11)),
+        gridcolor="rgba(255,255,255,0.06)",
+        zeroline=False,
+        linecolor="rgba(255,255,255,0.10)",
+        range=[-1.15, 1.15],
+    )
+    return fig
+
+
+def sha256_of(obj) -> str:
+    blob = json.dumps(obj, ensure_ascii=False, sort_keys=True, default=str)
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
+def build_evidence_payload() -> dict:
+    """构造一次举证所需的全部要素（供 PDF 与页面展示共用）。"""
+    rppg = compute_rppg()
+    now = datetime.now(TZ8)
+    report_id = "PX-{}-{:04X}".format(now.strftime("%Y%m%d"), random.randint(0, 0xFFFF))
+    generated_at = now.strftime("%Y-%m-%d %H:%M:%S") + " UTC+8"
+    corr = round(rppg["corr"], 2)
+
+    evidence = [
+        {
+            "id": "BX-01",
+            "type": "生物信号活体鉴伪",
+            "summary": "心率 {} BPM / 波形相关系数 {:.2f} / 合成嫌疑 {}%".format(RPPG_HR, corr, SYNTH_SCORE),
+        },
+        {
+            "id": "BX-02",
+            "type": "AI 蜜罐交互记录",
+            "summary": "通话接管 {}，录音转写 {} 条，套取收款账号 1 个".format(HONEYPOT_DURATION, len(HONEYPOT_SCRIPT)),
+        },
+        {
+            "id": "BX-03",
+            "type": "收款账号情报",
+            "summary": "卡号 {} / 户名 {} / 风险评分 {}/100".format(INTEL_CARD_NO, INTEL_CARD_HOLDER, RISK_SCORE),
+        },
+        {
+            "id": "BX-04",
+            "type": "报告元数据与哈希指纹",
+            "summary": "报告要素 JSON 规范化序列化后计算 SHA-256，作为完整性锚点",
+        },
+    ]
+    for item in evidence:
+        item["sha256"] = sha256_of(
+            {"id": item["id"], "type": item["type"], "summary": item["summary"], "report_id": report_id}
+        )
+
+    payload = {
+        "report_id": report_id,
+        "generated_at": generated_at,
+        "engine": "PoXiang v0.1-sim",
+        "corr": corr,
+        "evidence": evidence,
+    }
+    payload["sha256"] = sha256_of(payload)
+    return payload
+
+
+# ---------------------------------------------------------------------------
+# PDF
+# ---------------------------------------------------------------------------
+
+
+class _NumberedCanvas(rl_canvas.Canvas if REPORTLAB_AVAILABLE else object):
+    """两遍渲染，实现「第 X 页 · 共 Y 页」页脚。"""
+
+    def __init__(self, *args, **kwargs):
+        rl_canvas.Canvas.__init__(self, *args, **kwargs)
+        self._saved_page_states = []
+
+    def showPage(self):  # noqa: N802 - reportlab 接口命名
+        self._saved_page_states.append(dict(self.__dict__))
+        self._startPage()
+
+    def save(self):
+        total = len(self._saved_page_states)
+        for state in self._saved_page_states:
+            self.__dict__.update(state)
+            self._draw_footer(total)
+            rl_canvas.Canvas.showPage(self)
+        rl_canvas.Canvas.save(self)
+
+    def _draw_footer(self, total: int):
+        self.saveState()
+        self.setStrokeColor(rl_colors.HexColor("#C9D6E3"))
+        self.setLineWidth(0.5)
+        self.line(42, 44, A4[0] - 42, 44)
+        self.setFont(CJK_FONT, 8)
+        self.setFillColor(rl_colors.HexColor("#6B7C8F"))
+        self.drawString(42, 32, "PoXiang · 破相 AIGC 反诈防御系统")
+        self.drawRightString(A4[0] - 42, 32, "第 {} 页 · 共 {} 页".format(self._pageNumber, total))
+        self.restoreState()
+
+
+def _pdf_styles() -> dict:
+    base = ParagraphStyle(
+        "px-base",
+        fontName=CJK_FONT,
+        fontSize=9.5,
+        leading=15.5,
+        textColor=rl_colors.HexColor("#1B2430"),
+        wordWrap="CJK",
+    )
+    return {
+        "base": base,
+        "title": ParagraphStyle(
+            "px-title", parent=base, fontSize=20, leading=27, textColor=rl_colors.HexColor("#0B1420")
+        ),
+        "conf": ParagraphStyle(
+            "px-conf",
+            parent=base,
+            fontSize=8,
+            leading=11,
+            alignment=TA_RIGHT,
+            textColor=rl_colors.HexColor("#8894A3"),
+        ),
+        "meta": ParagraphStyle("px-meta", parent=base, fontSize=8.6, leading=14, textColor=rl_colors.HexColor("#55677A")),
+        "h2": ParagraphStyle(
+            "px-h2",
+            parent=base,
+            fontSize=11.5,
+            leading=18,
+            textColor=rl_colors.HexColor("#00707F"),
+            spaceBefore=12,
+            spaceAfter=6,
+        ),
+        "cell": ParagraphStyle("px-cell", parent=base, fontSize=8.6, leading=13.5),
+        "cell_head": ParagraphStyle(
+            "px-cell-head",
+            parent=base,
+            fontSize=8.6,
+            leading=13.5,
+            textColor=rl_colors.HexColor("#EAF7FF"),
+        ),
+        "sign": ParagraphStyle("px-sign", parent=base, fontSize=9.2, leading=22, textColor=rl_colors.HexColor("#1B2430")),
+    }
+
+
+def _pdf_table(rows, widths, styles, header=True):
+    table = Table(rows, colWidths=widths, hAlign="LEFT")
+    style = [
+        ("FONTNAME", (0, 0), (-1, -1), CJK_FONT),
+        ("FONTSIZE", (0, 0), (-1, -1), 8.6),
+        ("TEXTCOLOR", (0, 0), (-1, -1), rl_colors.HexColor("#1B2430")),
+        ("GRID", (0, 0), (-1, -1), 0.4, rl_colors.HexColor("#C9D6E3")),
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+        ("TOPPADDING", (0, 0), (-1, -1), 6),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+        ("LEFTPADDING", (0, 0), (-1, -1), 8),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 8),
+    ]
+    if header:
+        style += [
+            ("BACKGROUND", (0, 0), (-1, 0), rl_colors.HexColor("#0B1420")),
+            ("TEXTCOLOR", (0, 0), (-1, 0), rl_colors.HexColor("#7FE9FB")),
+        ]
+    table.setStyle(TableStyle(style))
+    return table
+
+
+def _cell(text: str, styles, head: bool = False) -> Paragraph:
+    return Paragraph(str(text), styles["cell_head"] if head else styles["cell"])
+
+
+def build_pdf(meta: dict) -> bytes:
+    """用 reportlab 生成 A4 举证报告，返回 PDF 字节流。"""
+    if not REPORTLAB_AVAILABLE:
+        raise RuntimeError("reportlab 不可用，无法生成 PDF 举证报告")
+
+    pdfmetrics.registerFont(UnicodeCIDFont(CJK_FONT))
+
+    styles = _pdf_styles()
+    buf = io.BytesIO()
+    doc = SimpleDocTemplate(
+        buf,
+        pagesize=A4,
+        leftMargin=42,
+        rightMargin=42,
+        topMargin=52,
+        bottomMargin=58,
+        title="破相 PoXiang 司法级电子证据举证报告",
+        author="破相 PoXiang",
+        subject="AIGC 换脸诈骗电子数据取证",
+    )
+    page_w = A4[0] - 84  # 511pt
+
+    story = []
+    # ---- 页眉 ----
+    story.append(Paragraph("POXIANG · CONFIDENTIAL", styles["conf"]))
+    story.append(Spacer(1, 6))
+    story.append(Paragraph("司法级电子证据举证报告", styles["title"]))
+    story.append(Spacer(1, 6))
+    story.append(
+        Paragraph(
+            "报告编号：{}　　生成时间：{}　　分析引擎：{}".format(
+                meta["report_id"], meta["generated_at"], meta["engine"]
+            ),
+            styles["meta"],
+        )
+    )
+    story.append(
+        HRFlowable(
+            width="100%",
+            thickness=1.2,
+            color=rl_colors.HexColor("#00A9C0"),
+            spaceBefore=6,
+            spaceAfter=4,
+            dash=None,
+        )
+    )
+
+    # ---- 一、案件摘要 ----
+    summary_rows = [
+        [_cell("项目", styles, True), _cell("内容", styles, True)],
+        [_cell("检材", styles), _cell("待鉴伪视频 sample_face_attack.mp4（本地演示样本，12.0 秒 / 30fps）", styles)],
+        [_cell("来源", styles), _cell("PoXiang 视频取证台 · 用户主动上传 / 演示模式内置样本", styles)],
+        [_cell("分析引擎", styles), _cell("PoXiang {} · rPPG 生物信号鉴伪 + 频域伪影检测".format(meta["engine"]), styles)],
+        [_cell("取证时间", styles), _cell(meta["generated_at"], styles)],
+    ]
+    # 章节标题与表格绑定为不可拆分单元，杜绝「标题留在页尾、表格跑到下一页」的孤行分页
+    story.append(
+        KeepTogether(
+            [
+                Paragraph("一、案件摘要", styles["h2"]),
+                _pdf_table(summary_rows, [86, page_w - 86], styles),
+            ]
+        )
+    )
+
+    # ---- 二、证据一 ----
+    liveness_rows = [
+        [_cell("检测项", styles, True), _cell("观测值", styles, True), _cell("判定", styles, True)],
+        [_cell("人脸生物信号心率（rPPG）", styles), _cell("{} BPM".format(RPPG_HR), styles), _cell("低于真人区间下限", styles)],
+        [_cell("波形相关系数", styles), _cell("{:.2f}".format(meta["corr"]), styles), _cell("弱相关", styles)],
+        [_cell("合成信号嫌疑", styles), _cell("{}%".format(SYNTH_SCORE), styles), _cell("高", styles)],
+        [_cell("综合结论", styles), _cell("存在合成信号特征（中高置信）", styles), _cell("建议人工复核", styles)],
+    ]
+    story.append(
+        KeepTogether(
+            [
+                Paragraph("二、证据一 · 生物信号活体鉴伪", styles["h2"]),
+                _pdf_table(liveness_rows, [158, 172, page_w - 330], styles),
+                Spacer(1, 6),
+                Paragraph(
+                    "判定依据：波形缺失 0.2～0.3Hz 呼吸调制分量，心率基频相位抖动异常低（相位标准差约为真人样本的 1/6），"
+                    "且 4.8～6.2Hz 频段检出生成式模型上采样伪影。",
+                    styles["base"],
+                ),
+            ]
+        )
+    )
+
+    # ---- 三、证据二 ----
+    chat_rows = [[_cell("时间", styles, True), _cell("角色", styles, True), _cell("内容摘录", styles, True)]]
+    for item in (HONEYPOT_SCRIPT[0], HONEYPOT_SCRIPT[4], HONEYPOT_SCRIPT[5], HONEYPOT_SCRIPT[6]):
+        role = "诈骗分子" if item["role"] == "scam" else "AI 替身"
+        chat_rows.append([_cell(item["time"], styles), _cell(role, styles), _cell(item["text"], styles)])
+    story.append(
+        KeepTogether(
+            [
+                Paragraph("三、证据二 · AI 蜜罐交互记录（摘录）", styles["h2"]),
+                _pdf_table(chat_rows, [56, 58, page_w - 114], styles),
+                Spacer(1, 6),
+                Paragraph(
+                    "说明：AI 替身全程未确认任何「安全账户」指令，通过反复确认卡号、户名与开户行反向套取收款账户信息，"
+                    "通话时长 {}，为资金冻结争取窗口期。".format(HONEYPOT_DURATION),
+                    styles["base"],
+                ),
+            ]
+        )
+    )
+
+    # ---- 四、证据三 ----
+    intel_rows = [
+        [_cell("字段", styles, True), _cell("值", styles, True)],
+        [_cell("收款账号", styles), _cell(INTEL_CARD_NO, styles)],
+        [_cell("户名", styles), _cell(INTEL_CARD_HOLDER, styles)],
+        [_cell("开户行", styles), _cell(INTEL_BANK, styles)],
+        [_cell("风险评分", styles), _cell("{}/100".format(RISK_SCORE), styles)],
+        [_cell("涉案话术标签", styles), _cell("冒充公检法 / 安全账户 / 屏幕共享", styles)],
+    ]
+    story.append(
+        KeepTogether(
+            [
+                Paragraph("四、证据三 · 收款账号情报", styles["h2"]),
+                _pdf_table(intel_rows, [100, page_w - 100], styles),
+            ]
+        )
+    )
+
+    # ---- 五、证据链 ----
+    chain_rows = [[_cell("证据编号", styles, True), _cell("类型", styles, True), _cell("SHA-256（前 16 位）", styles, True), _cell("状态", styles, True)]]
+    for item in meta["evidence"]:
+        chain_rows.append(
+            [
+                _cell(item["id"], styles),
+                _cell(item["type"], styles),
+                _cell(item["sha256"][:16], styles),
+                _cell("已固化", styles),
+            ]
+        )
+    story.append(
+        KeepTogether(
+            [
+                Paragraph("五、证据链完整性", styles["h2"]),
+                _pdf_table(chain_rows, [64, 148, 176, page_w - 388], styles),
+                Spacer(1, 6),
+                Paragraph(
+                    "报告整体哈希指纹（SHA-256）：{}".format(meta["sha256"]),
+                    styles["meta"],
+                ),
+            ]
+        )
+    )
+
+    # ---- 六、声明 ----
+    # 声明较长，只在标题处做条件分页：剩余空间不足 90pt 时整节换页，避免标题成为孤行
+    story.append(CondPageBreak(90))
+    story.append(
+        KeepTogether(
+            [
+                Paragraph("六、声明", styles["h2"]),
+                Paragraph(
+                    "1. 本报告由破相 PoXiang 系统自动生成，所有证据要素均经 SHA-256 哈希固化，任一字段被修改将导致指纹不一致。",
+                    styles["base"],
+                ),
+            ]
+        )
+    )
+    story.append(
+        Paragraph(
+            "2. 本报告所用检材与数据为本地模拟数据，仅用于系统功能演示，不构成法律意见，不得单独作为诉讼证据使用。",
+            styles["base"],
+        )
+    )
+    story.append(
+        Paragraph(
+            "3. 如需提交司法机关，应同时移交原始检材、录音文件与完整交互日志，可由具备资质的电子数据鉴定机构复核。",
+            styles["base"],
+        )
+    )
+    story.append(Spacer(1, 18))
+    story.append(Paragraph("取证人员：________________　　审核人：________________　　日期：________________", styles["sign"]))
+
+    doc.build(story, canvasmaker=_NumberedCanvas)
+    return buf.getvalue()
+
+
+# ---------------------------------------------------------------------------
+# 组件片段
+# ---------------------------------------------------------------------------
+
+
+def _module_tag(code: str, name: str) -> None:
+    st.markdown(
+        '<div class="px-module"><b>{}</b> · {}</div>'.format(code, name),
+        unsafe_allow_html=True,
+    )
+
+
+def _metric_card(label: str, value: str, hint: str, magenta: bool = False) -> str:
+    cls = "px-metric-value magenta" if magenta else "px-metric-value"
+    return (
+        '<div class="px-metric">'
+        '<div class="px-metric-label">{}</div>'
+        '<div class="{}">{}</div>'
+        '<div class="px-metric-hint">{}</div>'
+        "</div>"
+    ).format(label, cls, value, hint)
+
+
+ATTACK_CARDS = [
+    ("01", "摸鼻子", "请对方用手指轻触鼻尖并停留 2 秒", "鼻翼边缘纹理撕裂 / 关键点漂移"),
+    ("02", "侧头 45°", "请对方缓慢向左转头至 45°", "侧脸轮廓与耳部几何失真"),
+    ("03", "手掌遮脸", "手掌横向掠过面部 3 秒", "遮挡边缘融合伪影"),
+    ("04", "快速眨眼", "连续快速眨眼 3 次", "眼睑时序不一致 / 瞳孔高光错位"),
+]
+
+PIPELINE = [
+    ("STEP 01", "视频解码", "完成", False),
+    ("STEP 02", "人脸关键点追踪", "完成", False),
+    ("STEP 03", "rPPG 频谱分析", "完成", False),
+    ("STEP 04", "频域伪影检测", "进行中", True),
+]
+
+
+# ---------------------------------------------------------------------------
+# 标签页 1
+# ---------------------------------------------------------------------------
+
+
+def render_tab_liveness() -> None:
+    _module_tag("MODULE 01", "LIVENESS")
+    data = compute_rppg()
+
+    left, right = st.columns([5, 7], gap="medium")
+
+    with left:
+        st.markdown('<div class="px-card-title">视频取证台 · EVIDENCE INTAKE</div>', unsafe_allow_html=True)
+        uploaded = st.file_uploader("上传待鉴伪视频", type=["mp4", "mov", "avi", "mkv", "webm"])
+
+        if uploaded is not None:
+            payload = uploaded.getvalue()
+            try:
+                st.video(payload)
+            except Exception as exc:  # 编码不被浏览器支持时也不能白屏
+                st.warning("当前浏览器无法预览该视频，仍可继续分析。({})".format(exc))
+            size_mb = len(payload) / (1024 * 1024)
+            st.markdown(
+                (
+                    '<div class="px-card" style="margin-top:10px;">'
+                    '<div class="px-metric-label">当前检材</div>'
+                    '<div style="font-size:14px;color:#E6F1FF;margin:4px 0 10px;word-break:break-all;">{name}</div>'
+                    '<div style="display:flex;gap:18px;flex-wrap:wrap;font-size:12px;color:#8FA6BF;">'
+                    '<span>大小 <b class="px-num" style="color:#00E5FF;">{size:.2f} MB</b></span>'
+                    '<span>时长 <b class="px-num" style="color:#00E5FF;">--:--</b></span>'
+                    '<span>采样 <b class="px-num" style="color:#00E5FF;">30 fps</b></span>'
+                    "</div></div>"
+                ).format(name=uploaded.name, size=size_mb),
+                unsafe_allow_html=True,
+            )
+        else:
+            st.markdown(
+                '<div class="px-dropzone">'
+                '<span class="px-drop-icon">🎬</span>'
+                "拖入可疑视频，支持 MP4 / MOV / AVI，≤500MB<br/>"
+                "<b>当前为演示模式：使用内置样本</b>"
+                '<div class="px-demo-tag">DEMO SAMPLE · sample_face_attack.mp4</div>'
+                "</div>",
+                unsafe_allow_html=True,
+            )
+
+    with right:
+        st.markdown('<div class="px-card-title">rPPG 生物心率波形对比 · SPECTRUM</div>', unsafe_allow_html=True)
+        st.plotly_chart(build_rppg_figure(data), config={"displayModeBar": False})
+
+        c1, c2, c3 = st.columns(3)
+        with c1:
+            st.markdown(_metric_card("估算心率", "{} BPM".format(RPPG_HR), "真人区间 60–90"), unsafe_allow_html=True)
+        with c2:
+            st.markdown(
+                _metric_card("波形相关系数", "{:.2f}".format(data["corr"]), "真人-检材 归一化互相关"),
+                unsafe_allow_html=True,
+            )
+        with c3:
+            st.markdown(
+                _metric_card("合成信号嫌疑", "{}%".format(SYNTH_SCORE), "频域伪影 + 时序一致性", magenta=True),
+                unsafe_allow_html=True,
+            )
+
+        st.markdown(
+            '<div class="px-verdict"><b>判定：存在合成信号特征（中高置信）</b>'
+            "<span>依据：呼吸调制分量（0.2–0.3Hz）缺失、心率基频相位抖动异常低，"
+            "且高频段检出生成式上采样伪影。</span></div>",
+            unsafe_allow_html=True,
+        )
+
+    st.markdown('<div style="height:18px;"></div>', unsafe_allow_html=True)
+    st.markdown('<div class="px-card-title">主动破防指令 · CHALLENGE-REPONSE</div>', unsafe_allow_html=True)
+    cols = st.columns(4)
+    for col, (no, title, cmd, point) in zip(cols, ATTACK_CARDS):
+        with col:
+            st.markdown(
+                (
+                    '<div class="px-attack">'
+                    '<div class="px-attack-top"><span class="px-attack-no">{no}</span>'
+                    '<span class="px-tag-wait">待执行</span></div>'
+                    '<div class="px-attack-title">{title}</div>'
+                    '<div class="px-attack-cmd">{cmd}</div>'
+                    '<div class="px-attack-point">破防点 · {point}</div>'
+                    "</div>"
+                ).format(no=no, title=title, cmd=cmd, point=point),
+                unsafe_allow_html=True,
+            )
+
+    st.markdown('<div style="height:18px;"></div>', unsafe_allow_html=True)
+    st.markdown('<div class="px-card-title">鉴伪流水线 · PIPELINE</div>', unsafe_allow_html=True)
+    steps = "".join(
+        '<div class="px-pipe-step{active}">'
+        '<div class="px-pipe-idx">{idx}</div>'
+        '<div class="px-pipe-name">{name}</div>'
+        '<div class="px-pipe-state">{state}</div>'
+        '<div class="px-pipe-bar"></div>'
+        "</div>".format(active=" active" if active else "", idx=idx, name=name, state=state)
+        for idx, name, state, active in PIPELINE
+    )
+    st.markdown('<div class="px-pipe">{}</div>'.format(steps), unsafe_allow_html=True)
+
+
+# ---------------------------------------------------------------------------
+# 标签页 2
+# ---------------------------------------------------------------------------
+
+
+def _honeypot_intro() -> None:
+    st.markdown(
+        '<div class="px-banner"><b>HONEYPOT · 蜜罐反制</b>'
+        "AI 替身接管通话，拖延时间、套取收款账号，为冻结争取窗口期。</div>",
+        unsafe_allow_html=True,
+    )
+
+
+def _bubble_html(role: str, name: str, text: str, ts: str) -> str:
+    side = "left" if role == "scam" else "right"
+    avatar_cls = "scam" if role == "scam" else "ai"
+    emoji = "🎭" if role == "scam" else "🛡️"
+    return (
+        '<div class="px-msg {side}">'
+        '<div class="px-avatar {acls}">{emoji}</div>'
+        '<div class="px-bubble-wrap">'
+        '<div class="px-name">{name}</div>'
+        '<div class="px-bubble">{text}</div>'
+        '<div class="px-time">{ts}</div>'
+        "</div></div>"
+    ).format(side=side, acls=avatar_cls, emoji=emoji, name=name, text=text, ts=ts)
+
+
+def _pick_reply(user_text: str) -> str:
+    lowered = (user_text or "").strip()
+    for keywords, reply in CHAT_REPLIES:
+        if any(k in lowered for k in keywords):
+            return reply
+    return CHAT_DEFAULT
+
+
+def render_tab_honeypot() -> None:
+    _module_tag("MODULE 02", "HONEYPOT")
+    _honeypot_intro()
+
+    state = st.session_state
+    if "hp_step" not in state:
+        state["hp_step"] = 0
+    if "hp_extra" not in state:
+        state["hp_extra"] = []          # 用户以 AI 替身身份接话后的追加记录
+    if "hp_active" not in state:
+        state["hp_active"] = False
+
+    left, right = st.columns([8, 4], gap="medium")
+
+    with left:
+        st.markdown('<div class="px-card-title">通话接管台 · LIVE TRANSCRIPT</div>', unsafe_allow_html=True)
+
+        if state["hp_step"] == 0 and not state["hp_extra"]:
+            body = (
+                '<div class="px-msg left"><div class="px-avatar scam">🎭</div>'
+                '<div class="px-bubble-wrap"><div class="px-name">诈骗分子 · 未知号码</div>'
+                '<div class="px-bubble" style="color:#7E94A8;">［待接管］来电已进入破相蜜罐队列，'
+                "AI 替身尚未接管。点击「一键开启 AI 替身」开始周旋。</div>"
+                '<div class="px-time">--:--:--</div></div></div>'
+            )
+        else:
+            chunks = []
+            for idx, item in enumerate(HONEYPOT_SCRIPT):
+                if idx >= state["hp_step"]:
+                    break
+                name = "诈骗分子 · 未知号码" if item["role"] == "scam" else "AI 替身 · 小破"
+                chunks.append(_bubble_html(item["role"], name, item["text"], item["time"]))
+            for extra in state["hp_extra"]:
+                chunks.append(_bubble_html("ai", "AI 替身 · 小破", extra["text"], extra["ts"]))
+                chunks.append(
+                    _bubble_html("ai", "AI 替身 · 小破", extra["reply"], extra.get("ts_reply", extra["ts"]))
+                )
+            body = "".join(chunks)
+
+        st.markdown('<div class="px-chat">' + body + "</div>", unsafe_allow_html=True)
+
+        if state["hp_active"]:
+            st.markdown(
+                '<div style="font-family:var(--px-mono);font-size:11.5px;color:#7BFFD0;'
+                'letter-spacing:.08em;margin-top:8px;">● 通话已接管 {}</div>'.format(HONEYPOT_DURATION),
+                unsafe_allow_html=True,
+            )
+
+        b1, b2, b3 = st.columns([2, 1.4, 1.2])
+        with b1:
+            if st.button("▶ 一键开启 AI 替身", key="hp_takeover", type="primary"):
+                state["hp_active"] = True
+                state["hp_step"] = len(HONEYPOT_SCRIPT)
+                st.rerun()
+        with b2:
+            if st.button("推进一回合", key="hp_next"):
+                if state["hp_step"] < len(HONEYPOT_SCRIPT):
+                    state["hp_step"] += 1
+                    state["hp_active"] = True
+                st.rerun()
+        with b3:
+            if st.button("重置对话", key="hp_reset"):
+                state["hp_step"] = 0
+                state["hp_active"] = False
+                state["hp_extra"] = []
+                st.rerun()
+
+        submitted = _chat_input(state)
+        if submitted:
+            base = datetime(2026, 12, 3, 14, 5, 0) + timedelta(seconds=37 * len(state["hp_extra"]))
+            state["hp_extra"].append(
+                {
+                    "text": submitted,
+                    "reply": _pick_reply(submitted),
+                    "ts": base.strftime("%H:%M:%S"),
+                    "ts_reply": (base + timedelta(seconds=6)).strftime("%H:%M:%S"),
+                }
+            )
+            state["hp_active"] = True
+            st.rerun()
+
+    with right:
+        _render_intel_panel()
+
+
+def _chat_input(state):
+    """聊天输入框；若当前 Streamlit 版本不允许在 tab 内使用 chat_input 则降级。"""
+    try:
+        return st.chat_input("以 AI 替身身份接话…")
+    except Exception:
+        c1, c2 = st.columns([5, 1])
+        val = c1.text_input("以 AI 替身身份接话…", key="hp_chat_fallback", label_visibility="collapsed")
+        if c2.button("发送", key="hp_chat_send"):
+            return val
+        return None
+
+
+def _render_intel_panel() -> None:
+    st.markdown('<div class="px-card-title">情报提取 · INTEL</div>', unsafe_allow_html=True)
+    st.markdown(
+        (
+            '<div class="px-intel">'
+            '<div class="px-intel-label">收款账号 · ACCOUNT</div>'
+            '<div class="px-intel-card">{card}</div>'
+            '<div class="px-intel-label">户名 · HOLDER</div>'
+            '<div class="px-intel-value">{holder}</div>'
+            '<div class="px-intel-label">开户行 · BANK</div>'
+            '<div class="px-intel-value">{bank}</div>'
+            '<div class="px-intel-label">涉案话术 · PATTERN</div>'
+            '<div class="px-chips"><span class="px-chip">冒充公检法</span>'
+            '<span class="px-chip">安全账户</span><span class="px-chip">屏幕共享</span></div>'
+            '<div class="px-intel-label">风险评分 · RISK SCORE</div>'
+            '<div style="font-family:var(--px-mono);font-size:20px;color:#FF2E63;'
+            'text-shadow:0 0 16px rgba(255,46,99,.5);">{score}<span style="font-size:12px;color:#7E94A8;"> /100</span></div>'
+            '<div class="px-risk"><div class="px-risk-fill" style="width:{score}%"></div></div>'
+            '<div class="px-badge">● 已锁定 · 待移交反诈中心</div>'
+            '<div class="px-hash">证据已固化 SHA-256: {sha}…</div>'
+            "</div>"
+        ).format(card=INTEL_CARD_NO, holder=INTEL_CARD_HOLDER, bank=INTEL_BANK, score=RISK_SCORE, sha=EVIDENCE_SHA[:8]),
+        unsafe_allow_html=True,
+    )
+
+    st.markdown('<div style="height:12px;"></div>', unsafe_allow_html=True)
+    m1, m2, m3 = st.columns(3)
+    minis = [
+        (m1, HONEYPOT_DURATION, "通话时长"),
+        (m2, "1 个", "套取账号"),
+        (m3, "6 条", "话术样本"),
+    ]
+    for col, value, label in minis:
+        with col:
+            st.markdown(
+                '<div class="px-mini"><div class="px-mini-v">{}</div>'
+                '<div class="px-mini-k">{}</div></div>'.format(value, label),
+                unsafe_allow_html=True,
+            )
+
+
+# ---------------------------------------------------------------------------
+# 标签页 3
+# ---------------------------------------------------------------------------
+
+
+def render_tab_evidence() -> None:
+    _module_tag("MODULE 03", "EVIDENCE")
+    st.markdown(
+        '<div class="px-banner" style="border-left-color:#00E5FF;border-color:rgba(0,229,255,.28);'
+        'background:linear-gradient(90deg,rgba(0,229,255,.09),rgba(11,20,32,.35));">'
+        '<b style="color:#7FE9FB;">EVIDENCE · 司法级举证</b>'
+        "报告符合电子数据取证要素：精确时间戳、SHA-256 哈希指纹、完整证据链，可直接归档或移交。</div>",
+        unsafe_allow_html=True,
+    )
+
+    st.markdown('<div style="height:14px;"></div>', unsafe_allow_html=True)
+    state = st.session_state
+    if "pdf_bytes" not in state:
+        state["pdf_bytes"] = None
+    if "report_meta" not in state:
+        state["report_meta"] = None
+
+    if st.button("⚖ 生成司法级举证报告", key="ev_generate", type="primary"):
+        try:
+            meta = build_evidence_payload()
+            state["pdf_bytes"] = build_pdf(meta)
+            state["report_meta"] = meta
+        except Exception as exc:  # 生成失败不能白屏
+            state["pdf_bytes"] = None
+            state["report_meta"] = None
+            st.error("举证报告生成失败：{}".format(exc))
+
+    meta = state.get("report_meta")
+    pdf_bytes = state.get("pdf_bytes")
+
+    if pdf_bytes and meta:
+        st.markdown(
+            '<div class="px-ok">✔ 司法级举证报告已生成并完成哈希固化，可下载归档。</div>',
+            unsafe_allow_html=True,
+        )
+        st.markdown('<div style="height:12px;"></div>', unsafe_allow_html=True)
+
+        c1, c2, c3 = st.columns(3)
+        with c1:
+            st.markdown(
+                '<div class="px-metric"><div class="px-metric-label">报告编号</div>'
+                '<div class="px-num" style="font-size:16px;color:#00E5FF;">{}</div>'
+                '<div class="px-metric-hint">PoXiang Evidence ID</div></div>'.format(meta["report_id"]),
+                unsafe_allow_html=True,
+            )
+        with c2:
+            st.markdown(
+                '<div class="px-metric"><div class="px-metric-label">生成时间</div>'
+                '<div class="px-num" style="font-size:14px;color:#E6F1FF;">{}</div>'
+                '<div class="px-metric-hint">UTC+8 精确到秒</div></div>'.format(meta["generated_at"]),
+                unsafe_allow_html=True,
+            )
+        with c3:
+            st.markdown(
+                '<div class="px-metric"><div class="px-metric-label">SHA-256 指纹</div>'
+                '<div class="px-num" style="font-size:12px;color:#00E5FF;word-break:break-all;">{}…</div>'
+                '<div class="px-metric-hint">对报告要素 JSON 计算</div></div>'.format(meta["sha256"][:24]),
+                unsafe_allow_html=True,
+            )
+
+        st.markdown('<div style="height:12px;"></div>', unsafe_allow_html=True)
+        st.download_button(
+            "⬇ 下载 PDF 举证报告",
+            data=pdf_bytes,
+            file_name="PoXiang_Evidence_{}.pdf".format(meta["report_id"]),
+            mime="application/pdf",
+            key="ev_download",
+        )
+
+        st.markdown('<div style="height:14px;"></div>', unsafe_allow_html=True)
+        st.markdown('<div class="px-card-title">证据链预览 · CHAIN OF CUSTODY</div>', unsafe_allow_html=True)
+        rows = "".join(
+            "<tr><td class='mono'>{id}</td><td>{type}</td><td class='mono'>{sha}…</td>"
+            "<td class='ok'>已固化</td></tr>".format(id=e["id"], type=e["type"], sha=e["sha256"][:16])
+            for e in meta["evidence"]
+        )
+        st.markdown(
+            '<table class="px-evi-table"><thead><tr><th>证据编号</th><th>类型</th>'
+            "<th>SHA-256（前 16 位）</th><th>状态</th></tr></thead><tbody>{}</tbody></table>".format(rows),
+            unsafe_allow_html=True,
+        )
+    else:
+        st.markdown(
+            '<div class="px-skeleton">'
+            "<b style=\"color:#8FA6BF;\">报告预览骨架 · 尚未生成</b>"
+            '<div class="sk-line" style="width:62%;"></div>'
+            '<div class="sk-line" style="width:88%;"></div>'
+            '<div class="sk-line" style="width:74%;"></div>'
+            '<div class="sk-line" style="width:52%;"></div>'
+            "<div style=\"margin-top:12px;font-size:12px;\">"
+            "点击上方按钮后将生成 A4 六章节 PDF：案件摘要 / 活体鉴伪 / 蜜罐记录 / 账号情报 / 证据链 / 声明，"
+            "含页码与哈希指纹。</div></div>",
+            unsafe_allow_html=True,
+        )
+
+
+# ---------------------------------------------------------------------------
+# 主入口
+# ---------------------------------------------------------------------------
+
+
+def _render_hero() -> None:
+    st.markdown(
+        """
+<div class="px-hero">
+  <div class="px-hero-left">
+    <h1 class="px-title">破相 PoXiang</h1>
+    <div class="px-sub">AIGC 换脸 · 声纹克隆　实时鉴伪与反制系统</div>
+    <div class="px-pills">
+      <span class="px-pill"><i class="px-dot"></i>系统在线</span>
+      <span class="px-pill">模型 v0.1-sim</span>
+      <span class="px-pill">本地推理</span>
+      <span class="px-pill magenta">证据链已就绪</span>
+    </div>
+  </div>
+  <div class="px-hero-right">
+    <div class="px-hero-code">POXIANG / ANTI-FRAUD CORE</div>
+    <div class="px-hero-note">ZERO EXTERNAL DEPENDENCY · LOCAL ONLY</div>
+  </div>
+</div>
+""",
+        unsafe_allow_html=True,
+    )
+
+
+def main() -> None:
+    st.set_page_config(
+        page_title="破相 PoXiang · AIGC 反诈防御系统",
+        page_icon="🛡️",
+        layout="wide",
+        initial_sidebar_state="collapsed",
+    )
+    inject_css()
+    _render_hero()
+
+    tab_liveness, tab_honeypot, tab_evidence = st.tabs(
+        ["活体与物理破防鉴伪", "AI 蜜罐反制周旋", "司法级举证报告"]
+    )
+
+    with tab_liveness:
+        try:
+            render_tab_liveness()
+        except Exception as exc:
+            st.error("活体鉴伪模块渲染异常：{}".format(exc))
+
+    with tab_honeypot:
+        try:
+            render_tab_honeypot()
+        except Exception as exc:
+            st.error("蜜罐反制模块渲染异常：{}".format(exc))
+
+    with tab_evidence:
+        try:
+            render_tab_evidence()
+        except Exception as exc:
+            st.error("举证报告模块渲染异常：{}".format(exc))
+
+
+if __name__ == "__main__":
+    main()
