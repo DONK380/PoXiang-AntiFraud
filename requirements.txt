@@ -1,4 +1,7 @@
 streamlit>=1.40
 plotly>=5.24
 numpy>=1.26
+scipy>=1.11
 reportlab>=4.2
+opencv-python-headless>=4.9
+mediapipe>=1.0

@@ -38,6 +38,10 @@ chromadb/
 .vector_store/
 cache/
 
+# ---- MediaPipe 模型（首次运行自动下载，不入库）----
+models/*.task
+models/*.tflite
+
 # ---- 音视频检材（体积大，绝不入库）----
 *.mp4
 *.avi

@@ -1,4 +1,4 @@
-"""破相 PoXiang · AIGC 反诈防御系统（v0.1-sim，单文件 Streamlit 应用）。
+"""破相 PoXiang · AIGC 反诈防御系统（v2.0，单文件 Streamlit 应用）。
 
 三个模块：
   01 活体与物理破防鉴伪  —— rPPG 生物信号频谱对比 + 主动破防指令
@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import hashlib
+import html
 import io
 import json
 import random
@@ -19,6 +20,9 @@ from datetime import datetime, timedelta, timezone
 import numpy as np
 import plotly.graph_objects as go
 import streamlit as st
+
+from modules.vision import mediapipe_check as physical_module
+from modules.vision import rppg as rppg_module
 
 try:  # reportlab 属于可选重依赖，导入失败时页面仍需可用
     from reportlab.lib import colors as rl_colors
@@ -53,12 +57,10 @@ TZ8 = timezone(timedelta(hours=8))
 CYAN = "#00E5FF"
 MAGENTA = "#FF2E63"
 
-# 活体鉴伪模拟参数
-RPPG_FS = 30.0          # 采样率 Hz
-RPPG_DURATION = 12.0    # 时长 s
-FAKE_PHASE = 5.13       # 伪造曲线相位偏移；使真实 np.corrcoef 结果稳定落在 0.31（≈0.3096）
-RPPG_HR = 72            # 估算心率 BPM
-SYNTH_SCORE = 87        # 合成信号嫌疑 %
+# 活体鉴伪默认值（用户尚未上传视频 / 未分析时的兜底演示值）
+DEMO_BPM = 72.0
+DEMO_SNR_DB = 9.8
+DEMO_RISK = 78.0
 
 # 蜜罐情报常量
 INTEL_CARD_NO = "6222 0202 0011 8899 356"
@@ -419,51 +421,64 @@ header[data-testid="stHeader"]{background:transparent;}
 # ---------------------------------------------------------------------------
 
 
-def compute_rppg() -> dict:
-    """生成 rPPG 波形模拟数据（固定随机种子，保证每次渲染一致）。"""
-    np.random.seed(42)
-    t = np.arange(0.0, RPPG_DURATION, 1.0 / RPPG_FS)
-
-    # 真人：1.15Hz 心率基频 + 谐波 + 0.28Hz 呼吸调制 + 相位抖动 + 基线漂移 + 高频噪声
-    heart = np.sin(2 * np.pi * 1.15 * t + 0.25 * np.sin(2 * np.pi * 0.13 * t))
-    heart += 0.35 * np.sin(2 * np.pi * 2.30 * t + 0.6)
-    heart += 0.15 * np.sin(2 * np.pi * 3.45 * t + 1.1)
-    respiration = 0.45 * np.sin(2 * np.pi * 0.28 * t + 0.8)
-    drift = 0.12 * np.sin(2 * np.pi * 0.045 * t)
-    noise = 0.06 * np.random.randn(t.size)
-    real = heart + respiration + drift + noise
-    real = real / np.max(np.abs(real))
-
-    # 伪造：固定 1.20Hz 纯正弦，无呼吸调制、几乎无相位抖动、噪声极低
-    fake = np.sin(2 * np.pi * 1.20 * t + FAKE_PHASE) + 0.02 * np.random.randn(t.size)
-    fake = 0.92 * fake / np.max(np.abs(fake))
-
-    corr = float(np.corrcoef(real, fake)[0, 1])
-    return {"t": t, "real": real, "fake": fake, "corr": corr}
+def demo_liveness_result() -> dict:
+    """构造内置演示结果（不依赖任何视频文件，方便体验者一键演示）。"""
+    rppg = rppg_module.demo_result(bpm=DEMO_BPM)
+    physical = physical_module.demo_result()
+    return {
+        "rppg": rppg,
+        "physical": physical,
+        "physical_error": "",
+        "source": "demo",
+        "file_name": "内置演示样本 · demo_face_attack.mp4",
+        "file_size": 0,
+        "analyzed_at": datetime.now(TZ8).strftime("%H:%M:%S"),
+    }
 
 
-def build_rppg_figure(data: dict) -> go.Figure:
+def combined_risk(rppg, physical) -> tuple:
+    """综合风险评分 = 物理破防 70% + 信号质量缺口 30%。"""
+    signal_gap = 100.0 * (1.0 - float(rppg.quality))
+    physical_risk = float(physical.risk_score) if physical is not None else 50.0
+    risk = float(np.clip(0.7 * physical_risk + 0.3 * signal_gap, 0.0, 100.0))
+    if risk >= 60:
+        verdict = "高风险 · 高度疑似合成或物理攻击"
+    elif risk >= 30:
+        verdict = "中风险 · 存在可疑特征，建议人工复核"
+    else:
+        verdict = "低风险 · 未发现明显破防特征"
+    return risk, verdict
+
+
+def build_rppg_figure(result) -> go.Figure:
+    """实测 rPPG 波形 vs 按心率重构的基准波形。"""
     fig = go.Figure()
     fig.add_trace(
         go.Scatter(
-            x=data["t"],
-            y=data["real"],
-            name="真人活体（rPPG 提取）",
+            x=result.times,
+            y=result.waveform,
+            name="实测 rPPG（G 通道）",
             mode="lines",
-            line=dict(color=CYAN, width=2.2),
+            line=dict(color=CYAN, width=2.0),
             fill="tozeroy",
-            fillcolor="rgba(0,229,255,0.10)",
+            fillcolor="rgba(0,229,255,0.09)",
+            hovertemplate="%{x:.2f}s · %{y:.3f}<extra></extra>",
         )
     )
     fig.add_trace(
         go.Scatter(
-            x=data["t"],
-            y=data["fake"],
-            name="合成伪造（无呼吸调制）",
+            x=result.times,
+            y=result.reference,
+            name="基准脉搏波（{:.0f} BPM 重构）".format(result.bpm),
             mode="lines",
-            line=dict(color=MAGENTA, width=1.8, dash="dash"),
+            line=dict(color=MAGENTA, width=1.6, dash="dash"),
+            hovertemplate="%{x:.2f}s · %{y:.3f}<extra></extra>",
         )
     )
+
+    stacked = np.concatenate([np.asarray(result.waveform), np.asarray(result.reference)])
+    bound = max(0.35, float(np.max(np.abs(stacked))) * 1.18)
+
     fig.update_layout(
         template="plotly_dark",
         paper_bgcolor="rgba(0,0,0,0)",
@@ -485,7 +500,7 @@ def build_rppg_figure(data: dict) -> go.Figure:
         gridcolor="rgba(255,255,255,0.06)",
         zeroline=False,
         linecolor="rgba(255,255,255,0.10)",
-        range=[-1.15, 1.15],
+        range=[-bound, bound],
     )
     return fig
 
@@ -495,19 +510,40 @@ def sha256_of(obj) -> str:
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
 
-def build_evidence_payload() -> dict:
-    """构造一次举证所需的全部要素（供 PDF 与页面展示共用）。"""
-    rppg = compute_rppg()
+def build_evidence_payload(liveness: dict = None) -> dict:
+    """构造一次举证所需的全部要素（供 PDF 与页面展示共用）。
+
+    ``liveness`` 为标签页 1 的最近一次分析结果；为空时退回内置演示值，并在报告中注明数据来源。
+    """
     now = datetime.now(TZ8)
     report_id = "PX-{}-{:04X}".format(now.strftime("%Y%m%d"), random.randint(0, 0xFFFF))
     generated_at = now.strftime("%Y-%m-%d %H:%M:%S") + " UTC+8"
-    corr = round(rppg["corr"], 2)
+
+    rppg = (liveness or {}).get("rppg")
+    physical = (liveness or {}).get("physical")
+    source = (liveness or {}).get("source", "demo")
+
+    if rppg is not None:
+        bpm = float(rppg.bpm)
+        snr = float(rppg.snr_db)
+        quality = float(rppg.quality)
+        risk, verdict = combined_risk(rppg, physical)
+    else:
+        bpm, snr, quality = DEMO_BPM, DEMO_SNR_DB, 0.90
+        risk, verdict = DEMO_RISK, "高风险 · 高度疑似合成或物理攻击"
+
+    event_count = len(physical.events) if physical is not None else 0
+    physical_verdict = physical.verdict if physical is not None else "未执行物理破防检测"
+    data_source = "内置演示数据" if (rppg is None or source == "demo") else "用户上传视频"
+    metrics = physical.metrics if physical is not None else {}
+    file_name = (liveness or {}).get("file_name") or "内置演示样本"
+    duration = float(rppg.duration) if rppg is not None else 12.0
 
     evidence = [
         {
             "id": "BX-01",
             "type": "生物信号活体鉴伪",
-            "summary": "心率 {} BPM / 波形相关系数 {:.2f} / 合成嫌疑 {}%".format(RPPG_HR, corr, SYNTH_SCORE),
+            "summary": "心率 {:.0f} BPM / 信噪比 {:.1f} dB / 综合风险 {:.0f}/100".format(bpm, snr, risk),
         },
         {
             "id": "BX-02",
@@ -533,8 +569,20 @@ def build_evidence_payload() -> dict:
     payload = {
         "report_id": report_id,
         "generated_at": generated_at,
-        "engine": "PoXiang v0.1-sim",
-        "corr": corr,
+        "engine": "PoXiang v2.0",
+        "data_source": data_source,
+        "file_name": file_name,
+        "duration": round(duration, 1),
+        "bpm": round(bpm, 1),
+        "snr_db": round(snr, 2),
+        "signal_quality": round(quality, 3),
+        "risk_score": round(risk, 1),
+        "verdict": verdict,
+        "physical_verdict": physical_verdict,
+        "event_count": event_count,
+        "max_yaw": metrics.get("max_yaw", 0.0),
+        "occlusion_seconds": metrics.get("occlusion_seconds", 0.0),
+        "jitter_events": metrics.get("jitter_events", 0),
         "evidence": evidence,
     }
     payload["sha256"] = sha256_of(payload)
@@ -697,9 +745,9 @@ def build_pdf(meta: dict) -> bytes:
     # ---- 一、案件摘要 ----
     summary_rows = [
         [_cell("项目", styles, True), _cell("内容", styles, True)],
-        [_cell("检材", styles), _cell("待鉴伪视频 sample_face_attack.mp4（本地演示样本，12.0 秒 / 30fps）", styles)],
-        [_cell("来源", styles), _cell("PoXiang 视频取证台 · 用户主动上传 / 演示模式内置样本", styles)],
-        [_cell("分析引擎", styles), _cell("PoXiang {} · rPPG 生物信号鉴伪 + 频域伪影检测".format(meta["engine"]), styles)],
+        [_cell("检材", styles), _cell("{}（{:.1f} 秒）".format(meta.get("file_name", "内置演示样本"), meta.get("duration", 0.0)), styles)],
+        [_cell("数据来源", styles), _cell(meta.get("data_source", "内置演示数据"), styles)],
+        [_cell("分析引擎", styles), _cell("{} · rPPG 频域分析 + MediaPipe FaceMesh 物理破防".format(meta.get("engine", "PoXiang v2.0")), styles)],
         [_cell("取证时间", styles), _cell(meta["generated_at"], styles)],
     ]
     # 章节标题与表格绑定为不可拆分单元，杜绝「标题留在页尾、表格跑到下一页」的孤行分页
@@ -713,22 +761,32 @@ def build_pdf(meta: dict) -> bytes:
     )
 
     # ---- 二、证据一 ----
+    bpm_ok = 40.0 <= float(meta.get("bpm", 0.0)) <= 180.0
     liveness_rows = [
         [_cell("检测项", styles, True), _cell("观测值", styles, True), _cell("判定", styles, True)],
-        [_cell("人脸生物信号心率（rPPG）", styles), _cell("{} BPM".format(RPPG_HR), styles), _cell("低于真人区间下限", styles)],
-        [_cell("波形相关系数", styles), _cell("{:.2f}".format(meta["corr"]), styles), _cell("弱相关", styles)],
-        [_cell("合成信号嫌疑", styles), _cell("{}%".format(SYNTH_SCORE), styles), _cell("高", styles)],
-        [_cell("综合结论", styles), _cell("存在合成信号特征（中高置信）", styles), _cell("建议人工复核", styles)],
+        [_cell("心率（rPPG 频谱）", styles), _cell("{:.0f} BPM".format(meta["bpm"]), styles), _cell("生理区间内" if bpm_ok else "超出区间", styles)],
+        [_cell("信号信噪比（SNR）", styles), _cell("{:.1f} dB".format(meta["snr_db"]), styles), _cell("信号可用" if meta["snr_db"] >= 3 else "噪声偏高", styles)],
+        [_cell("物理破防检测", styles), _cell("{:.0f}/100".format(meta["risk_score"]), styles), _cell(meta["physical_verdict"], styles)],
+        [_cell("物理异常事件", styles), _cell("{} 条".format(meta["event_count"]), styles), _cell("已记录时间戳", styles)],
+        [_cell("综合结论", styles), _cell(meta["verdict"], styles), _cell("建议人工复核", styles)],
     ]
     story.append(
         KeepTogether(
             [
-                Paragraph("二、证据一 · 生物信号活体鉴伪", styles["h2"]),
-                _pdf_table(liveness_rows, [158, 172, page_w - 330], styles),
+                Paragraph("二、证据一 · 生物信号与物理破防", styles["h2"]),
+                _pdf_table(liveness_rows, [158, 205, page_w - 363], styles),
                 Spacer(1, 6),
                 Paragraph(
-                    "判定依据：波形缺失 0.2～0.3Hz 呼吸调制分量，心率基频相位抖动异常低（相位标准差约为真人样本的 1/6），"
-                    "且 4.8～6.2Hz 频段检出生成式模型上采样伪影。",
+                    "判定依据：rPPG 心率 {:.0f} BPM、信噪比 {:.1f} dB（信号质量 {:.0%}）；MediaPipe FaceMesh 检出 {} 条物理异常，"
+                    "最大偏航角 {:.0f}°、遮挡累计 {:.1f} 秒、关键点跳变 {} 次。".format(
+                        meta["bpm"],
+                        meta["snr_db"],
+                        float(meta.get("signal_quality", 0.0)),
+                        meta["event_count"],
+                        float(meta.get("max_yaw", 0.0)),
+                        float(meta.get("occlusion_seconds", 0.0)),
+                        int(meta.get("jitter_events", 0)),
+                    ),
                     styles["base"],
                 ),
             ]
@@ -861,12 +919,22 @@ ATTACK_CARDS = [
     ("04", "快速眨眼", "连续快速眨眼 3 次", "眼睑时序不一致 / 瞳孔高光错位"),
 ]
 
-PIPELINE = [
-    ("STEP 01", "视频解码", "完成", False),
-    ("STEP 02", "人脸关键点追踪", "完成", False),
-    ("STEP 03", "rPPG 频谱分析", "完成", False),
-    ("STEP 04", "频域伪影检测", "进行中", True),
-]
+PIPELINE_STEPS = ["视频解码", "FaceMesh 关键点", "rPPG 频谱分析", "物理破防判定"]
+
+
+def _pipeline_html(has_result: bool) -> str:
+    parts = []
+    for idx, name in enumerate(PIPELINE_STEPS, start=1):
+        state = "完成" if has_result else "待运行"
+        parts.append(
+            '<div class="px-pipe-step">'
+            '<div class="px-pipe-idx">STEP {:02d}</div>'
+            '<div class="px-pipe-name">{}</div>'
+            '<div class="px-pipe-state">{}</div>'
+            '<div class="px-pipe-bar"></div>'
+            "</div>".format(idx, name, state)
+        )
+    return '<div class="px-pipe">{}</div>'.format("".join(parts))
 
 
 # ---------------------------------------------------------------------------
@@ -874,9 +942,153 @@ PIPELINE = [
 # ---------------------------------------------------------------------------
 
 
+def _liveness_placeholder() -> None:
+    st.markdown(
+        '<div class="px-skeleton" style="margin-top:6px;">'
+        '<b style="color:#8FA6BF;">尚未分析 · NO SIGNAL</b>'
+        '<div class="sk-line" style="width:78%;"></div>'
+        '<div class="sk-line" style="width:92%;"></div>'
+        '<div class="sk-line" style="width:64%;"></div>'
+        '<div style="margin-top:12px;font-size:12px;line-height:1.8;">'
+        "上传一段正脸视频后点击「⚡ 开始鉴伪分析」，系统会提取额头/脸颊 G 通道并做 FFT 频谱分析；"
+        "没带视频时可直接点「🧪 一键加载演示数据」。</div></div>",
+        unsafe_allow_html=True,
+    )
+
+
+def _run_liveness_analysis(uploaded, status) -> dict:
+    """执行 rPPG + 物理破防两段分析；物理破防失败不阻断整体结果。"""
+    data = uploaded.getvalue()
+
+    status.write("① rPPG：定位额头 / 双脸颊 ROI，提取 G 通道均值并做 0.7–3.0 Hz 带通滤波…")
+    bar1 = st.progress(0.0)
+    try:
+        rppg_res = rppg_module.analyze_video(
+            data,
+            sample_fps=15,
+            max_seconds=30,
+            progress=lambda v: bar1.progress(min(1.0, max(0.0, float(v)))),
+        )
+    finally:
+        bar1.empty()
+
+    status.write("② MediaPipe FaceMesh：检测大角度侧脸、手部遮挡与关键点跳变…")
+    physical_res, physical_error = None, ""
+    bar2 = st.progress(0.0)
+    try:
+        physical_res = physical_module.analyze_video(
+            data,
+            sample_fps=8,
+            max_seconds=20,
+            progress=lambda v: bar2.progress(min(1.0, max(0.0, float(v)))),
+        )
+    except physical_module.PhysicalCheckError as exc:
+        physical_error = str(exc)
+    finally:
+        bar2.empty()
+
+    return {
+        "rppg": rppg_res,
+        "physical": physical_res,
+        "physical_error": physical_error,
+        "source": "video",
+        "file_name": uploaded.name,
+        "file_size": len(data),
+        "analyzed_at": datetime.now(TZ8).strftime("%H:%M:%S"),
+    }
+
+
+def _render_physical_panel(result) -> None:
+    st.markdown('<div class="px-card-title">物理破防检测 · PHYSICAL CHALLENGE</div>', unsafe_allow_html=True)
+
+    if not result:
+        st.markdown(
+            '<div class="px-skeleton">尚未执行物理破防检测。上传视频后开始分析，'
+            "系统会逐帧输出侧脸、遮挡与关键点异常的判定。</div>",
+            unsafe_allow_html=True,
+        )
+        return
+
+    physical = result.get("physical")
+    error = result.get("physical_error", "")
+    if physical is None:
+        st.markdown(
+            '<div class="px-skeleton">物理破防模块未完成：{}</div>'.format(html.escape(error or "未知原因")),
+            unsafe_allow_html=True,
+        )
+        return
+
+    left, right = st.columns([4, 6], gap="medium")
+    metrics = physical.metrics or {}
+    with left:
+        level = "高" if physical.risk_score >= 55 else ("中" if physical.risk_score >= 25 else "低")
+        color = MAGENTA if level != "低" else "#4ED6A8"
+        st.markdown(
+            '<div class="px-card" style="padding:18px 20px;">'
+            '<div class="px-metric-label">物理破防判定</div>'
+            '<div style="font-size:17px;font-weight:700;color:#EAF7FF;margin:6px 0 4px;">{verdict}</div>'
+            '<div style="font-family:var(--px-mono);font-size:26px;color:{color};text-shadow:0 0 16px {shadow};">'
+            "{score:.0f}<span style=\"font-size:13px;color:#7E94A8;\"> /100</span></div>"
+            '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px;">'
+            '<span class="px-chip" style="color:#BFE9F5;border-color:rgba(0,229,255,.32);background:rgba(0,229,255,.07);">'
+            "最大偏航 {yaw:.0f}°</span>"
+            '<span class="px-chip" style="color:#BFE9F5;border-color:rgba(0,229,255,.32);background:rgba(0,229,255,.07);">'
+            "遮挡 {occ:.1f}s</span>"
+            '<span class="px-chip" style="color:#BFE9F5;border-color:rgba(0,229,255,.32);background:rgba(0,229,255,.07);">'
+            "跳变 {jit} 次</span>"
+            '<span class="px-chip" style="color:#BFE9F5;border-color:rgba(0,229,255,.32);background:rgba(0,229,255,.07);">'
+            "人脸检出 {face:.0%}</span>"
+            "</div>"
+            '<div class="px-hash">分析帧数 {frames} · 数据来源 {src}</div>'
+            "</div>".format(
+                verdict=html.escape(physical.verdict),
+                color=color,
+                shadow="rgba(255,46,99,.45)" if level != "低" else "rgba(78,214,168,.35)",
+                score=physical.risk_score,
+                yaw=float(metrics.get("max_yaw", 0.0)),
+                occ=float(metrics.get("occlusion_seconds", 0.0)),
+                jit=int(metrics.get("jitter_events", 0)),
+                face=float(metrics.get("face_ratio", 0.0)),
+                frames=physical.frames_analyzed,
+                src="内置演示数据" if physical.source == "demo" else "用户上传视频",
+            ),
+            unsafe_allow_html=True,
+        )
+
+    with right:
+        st.markdown('<div class="px-metric-label">异常时间戳 · ANOMALY TIMELINE</div>', unsafe_allow_html=True)
+        if not physical.events:
+            st.markdown(
+                '<div class="px-skeleton" style="margin-top:8px;">未检出异常事件 · 未发现大角度侧脸、遮挡或关键点跳变</div>',
+                unsafe_allow_html=True,
+            )
+        else:
+            rows = "".join(
+                "<tr><td class='mono'>{}</td><td>{}</td><td>{}</td>"
+                "<td style=\"color:{};font-weight:600;\">{}</td></tr>".format(
+                    "{:.1f}s".format(event.t),
+                    html.escape(event.kind),
+                    html.escape(event.detail),
+                    MAGENTA if event.severity == "高" else "#FFB3C6",
+                    html.escape(event.severity),
+                )
+                for event in physical.events
+            )
+            st.markdown(
+                '<table class="px-evi-table" style="margin-top:8px;"><thead><tr>'
+                "<th>时间</th><th>类型</th><th>详情</th><th>等级</th></tr></thead>"
+                "<tbody>{}</tbody></table>".format(rows),
+                unsafe_allow_html=True,
+            )
+        for warning in physical.warnings:
+            st.caption("⚠ " + warning)
+
+
 def render_tab_liveness() -> None:
     _module_tag("MODULE 01", "LIVENESS")
-    data = compute_rppg()
+    state = st.session_state
+    if "liveness" not in state:
+        state["liveness"] = None
 
     left, right = st.columns([5, 7], gap="medium")
 
@@ -898,10 +1110,10 @@ def render_tab_liveness() -> None:
                     '<div style="font-size:14px;color:#E6F1FF;margin:4px 0 10px;word-break:break-all;">{name}</div>'
                     '<div style="display:flex;gap:18px;flex-wrap:wrap;font-size:12px;color:#8FA6BF;">'
                     '<span>大小 <b class="px-num" style="color:#00E5FF;">{size:.2f} MB</b></span>'
-                    '<span>时长 <b class="px-num" style="color:#00E5FF;">--:--</b></span>'
-                    '<span>采样 <b class="px-num" style="color:#00E5FF;">30 fps</b></span>'
+                    '<span>分析上限 <b class="px-num" style="color:#00E5FF;">前 30s</b></span>'
+                    '<span>采样 <b class="px-num" style="color:#00E5FF;">15 fps</b></span>'
                     "</div></div>"
-                ).format(name=uploaded.name, size=size_mb),
+                ).format(name=html.escape(uploaded.name), size=size_mb),
                 unsafe_allow_html=True,
             )
         else:
@@ -909,36 +1121,93 @@ def render_tab_liveness() -> None:
                 '<div class="px-dropzone">'
                 '<span class="px-drop-icon">🎬</span>'
                 "拖入可疑视频，支持 MP4 / MOV / AVI，≤500MB<br/>"
-                "<b>当前为演示模式：使用内置样本</b>"
-                '<div class="px-demo-tag">DEMO SAMPLE · sample_face_attack.mp4</div>'
+                "<b>当前为演示模式：可一键加载内置样本</b>"
+                '<div class="px-demo-tag">DEMO SAMPLE · demo_face_attack.mp4</div>'
                 "</div>",
                 unsafe_allow_html=True,
             )
 
+        b1, b2 = st.columns([1.2, 1])
+        with b1:
+            run_clicked = st.button(
+                "⚡ 开始鉴伪分析",
+                key="lv_run",
+                type="primary",
+                disabled=uploaded is None,
+                help="上传视频后可执行真实 rPPG 与 MediaPipe 分析",
+            )
+        with b2:
+            demo_clicked = st.button("🧪 一键加载演示数据", key="lv_demo")
+
+        st.caption("全部分析在本机完成：rPPG 约 5–15 秒，物理破防约 10–40 秒（取决于视频长度）。")
+
+        if run_clicked and uploaded is not None:
+            status = st.status("正在进行活体鉴伪分析…", expanded=True)
+            with status:
+                try:
+                    result = _run_liveness_analysis(uploaded, status)
+                except rppg_module.RppgError as exc:
+                    status.update(label="分析未完成 · 未检测到可用生物信号", state="error", expanded=True)
+                    st.warning("rPPG 提取失败：{}".format(exc))
+                    st.info("可点击「🧪 一键加载演示数据」查看完整流程，或换一段正脸、光线均匀、时长 ≥3 秒的视频。")
+                except Exception as exc:  # 兜底：绝不白屏
+                    status.update(label="分析异常", state="error", expanded=True)
+                    st.error("分析过程出现未预期错误：{}".format(exc))
+                else:
+                    state["liveness"] = result
+                    status.update(label="分析完成", state="complete", expanded=False)
+
+        if demo_clicked:
+            state["liveness"] = demo_liveness_result()
+
     with right:
+        result = state.get("liveness")
         st.markdown('<div class="px-card-title">rPPG 生物心率波形对比 · SPECTRUM</div>', unsafe_allow_html=True)
-        st.plotly_chart(build_rppg_figure(data), config={"displayModeBar": False})
 
-        c1, c2, c3 = st.columns(3)
-        with c1:
-            st.markdown(_metric_card("估算心率", "{} BPM".format(RPPG_HR), "真人区间 60–90"), unsafe_allow_html=True)
-        with c2:
+        if result is None:
+            _liveness_placeholder()
+        else:
+            rppg_res = result["rppg"]
+            physical = result.get("physical")
+            risk, verdict = combined_risk(rppg_res, physical)
+
+            st.plotly_chart(build_rppg_figure(rppg_res), config={"displayModeBar": False})
+
+            c1, c2, c3 = st.columns(3)
+            with c1:
+                st.markdown(
+                    _metric_card("心率 BPM", "{:.0f}".format(rppg_res.bpm), "FFT 主峰 · 0.7–3.0 Hz"),
+                    unsafe_allow_html=True,
+                )
+            with c2:
+                st.markdown(
+                    _metric_card("信噪比 SNR", "{:.1f} dB".format(rppg_res.snr_db), "峰值带 / 背景噪声"),
+                    unsafe_allow_html=True,
+                )
+            with c3:
+                st.markdown(
+                    _metric_card("综合风险", "{:.0f}".format(risk), "物理 70% + 信号 30%", magenta=True),
+                    unsafe_allow_html=True,
+                )
+
+            source_tag = "内置演示数据" if result.get("source") == "demo" else "真实视频提取"
             st.markdown(
-                _metric_card("波形相关系数", "{:.2f}".format(data["corr"]), "真人-检材 归一化互相关"),
+                '<div class="px-verdict"><b>判定：{}</b>'
+                "<span>数据来源：{} · 检材：{} · 分析于 {} · 信号质量 {:.0%}</span></div>".format(
+                    html.escape(verdict),
+                    source_tag,
+                    html.escape(str(result.get("file_name", ""))),
+                    html.escape(str(result.get("analyzed_at", ""))),
+                    float(rppg_res.quality),
+                ),
                 unsafe_allow_html=True,
             )
-        with c3:
-            st.markdown(
-                _metric_card("合成信号嫌疑", "{}%".format(SYNTH_SCORE), "频域伪影 + 时序一致性", magenta=True),
-                unsafe_allow_html=True,
-            )
 
-        st.markdown(
-            '<div class="px-verdict"><b>判定：存在合成信号特征（中高置信）</b>'
-            "<span>依据：呼吸调制分量（0.2–0.3Hz）缺失、心率基频相位抖动异常低，"
-            "且高频段检出生成式上采样伪影。</span></div>",
-            unsafe_allow_html=True,
-        )
+            for warning in rppg_res.warnings:
+                st.caption("⚠ " + warning)
+
+    st.markdown('<div style="height:18px;"></div>', unsafe_allow_html=True)
+    _render_physical_panel(state.get("liveness"))
 
     st.markdown('<div style="height:18px;"></div>', unsafe_allow_html=True)
     st.markdown('<div class="px-card-title">主动破防指令 · CHALLENGE-REPONSE</div>', unsafe_allow_html=True)
@@ -960,16 +1229,7 @@ def render_tab_liveness() -> None:
 
     st.markdown('<div style="height:18px;"></div>', unsafe_allow_html=True)
     st.markdown('<div class="px-card-title">鉴伪流水线 · PIPELINE</div>', unsafe_allow_html=True)
-    steps = "".join(
-        '<div class="px-pipe-step{active}">'
-        '<div class="px-pipe-idx">{idx}</div>'
-        '<div class="px-pipe-name">{name}</div>'
-        '<div class="px-pipe-state">{state}</div>'
-        '<div class="px-pipe-bar"></div>'
-        "</div>".format(active=" active" if active else "", idx=idx, name=name, state=state)
-        for idx, name, state, active in PIPELINE
-    )
-    st.markdown('<div class="px-pipe">{}</div>'.format(steps), unsafe_allow_html=True)
+    st.markdown(_pipeline_html(state.get("liveness") is not None), unsafe_allow_html=True)
 
 
 # ---------------------------------------------------------------------------
@@ -1170,7 +1430,7 @@ def render_tab_evidence() -> None:
 
     if st.button("⚖ 生成司法级举证报告", key="ev_generate", type="primary"):
         try:
-            meta = build_evidence_payload()
+            meta = build_evidence_payload(liveness=state.get("liveness"))
             state["pdf_bytes"] = build_pdf(meta)
             state["report_meta"] = meta
         except Exception as exc:  # 生成失败不能白屏
@@ -1261,14 +1521,14 @@ def _render_hero() -> None:
     <div class="px-sub">AIGC 换脸 · 声纹克隆　实时鉴伪与反制系统</div>
     <div class="px-pills">
       <span class="px-pill"><i class="px-dot"></i>系统在线</span>
-      <span class="px-pill">模型 v0.1-sim</span>
+      <span class="px-pill">引擎 v2.0 · rPPG + FaceMesh</span>
       <span class="px-pill">本地推理</span>
       <span class="px-pill magenta">证据链已就绪</span>
     </div>
   </div>
   <div class="px-hero-right">
     <div class="px-hero-code">POXIANG / ANTI-FRAUD CORE</div>
-    <div class="px-hero-note">ZERO EXTERNAL DEPENDENCY · LOCAL ONLY</div>
+    <div class="px-hero-note">LOCAL CV INFERENCE · MEDIAPIPE TASKS</div>
   </div>
 </div>
 """,

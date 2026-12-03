@@ -17,6 +17,7 @@ import re
 import sys
 from pathlib import Path
 
+import numpy as np
 import pytest
 from streamlit.testing.v1 import AppTest
 
@@ -113,8 +114,25 @@ def test_关键文案就位_页面可检索到核心关键词(keyword):
 def test_关键组件就位_rPPG图表与聊天输入存在():
     at = _new_app()
 
-    assert len(at.get("plotly_chart")) >= 1, "活体鉴伪页缺少 rPPG 波形对比图（plotly_chart）"
     assert len(at.chat_input) >= 1, "蜜罐反制页缺少接话输入框（chat_input）"
+
+    # v2.0：波形图在分析完成后才渲染，这里走「一键加载演示数据」的真实交互路径
+    _find_button(at, "一键加载演示数据").click().run()
+    _assert_no_exception(at, "加载演示数据后")
+    assert len(at.get("plotly_chart")) >= 1, "加载演示数据后仍缺少 rPPG 波形对比图"
+
+
+def test_加载演示数据_展示心率信噪比与物理破防面板():
+    at = _new_app()
+
+    _find_button(at, "一键加载演示数据").click().run()
+    _assert_no_exception(at, "加载演示数据后")
+
+    text = _page_text(at)
+    for keyword in ("心率 BPM", "信噪比 SNR", "综合风险", "物理破防判定", "异常时间戳"):
+        assert keyword in text, "演示数据结果缺少「{}」区块".format(keyword)
+
+    assert "内置演示数据" in text, "演示数据必须显式标注来源，避免被误认为真实检测"
 
 
 # ---------------------------------------------------------------------------
@@ -279,17 +297,45 @@ def test_连续两次运行_无异常且页面稳定():
 # ---------------------------------------------------------------------------
 
 
-def test_rppg相关系数_稳定为031且波形长度正确():
-    data = poxiang.compute_rppg()
-    again = poxiang.compute_rppg()
+def test_rppg_纯信号处理_能还原已知心率():
+    """给 72 BPM 的合成脉搏叠加噪声，滤波 + FFT 后应还原到 ±3 BPM。"""
+    fs = 30.0
+    t = np.arange(0.0, 20.0, 1.0 / fs)
+    f0 = 72.0 / 60.0
+    rng = np.random.default_rng(1)
+    sig = np.sin(2 * np.pi * f0 * t)
+    sig += 0.4 * np.sin(2 * np.pi * 2 * f0 * t + 0.3)
+    sig += 0.35 * rng.standard_normal(t.size)
 
-    assert round(data["corr"], 2) == 0.31, "rPPG 相关系数应为 0.31，实际 {}".format(
-        round(data["corr"], 2)
+    filtered = poxiang.rppg_module.bandpass_filter(sig, fs)
+    bpm, snr_db, peak_hz = poxiang.rppg_module.compute_bpm(filtered, fs)
+
+    assert abs(bpm - 72.0) <= 3.0, "72 BPM 输入被还原为 {:.2f} BPM，超出 ±3 容差".format(bpm)
+    assert abs(peak_hz - 1.2) <= 0.05, "FFT 主峰应在 1.2 Hz 附近，实际 {:.3f} Hz".format(peak_hz)
+    assert snr_db > 3.0, "合成信号信噪比应显著为正，实际 {:.2f} dB".format(snr_db)
+
+
+def test_rppg_演示数据_可复现且形态正确():
+    demo = poxiang.rppg_module.demo_result(bpm=72)
+    again = poxiang.rppg_module.demo_result(bpm=72)
+
+    assert 60.0 <= demo.bpm <= 85.0, "演示心率应落在 60–85 BPM，实际 {:.1f}".format(demo.bpm)
+    assert demo.waveform.shape == demo.times.shape == demo.reference.shape == (360,), (
+        "演示数据采样点应为 30Hz × 12s = 360"
     )
-    assert data["corr"] == again["corr"], "同一进程两次计算相关系数不一致，随机种子未固定"
-    assert data["real"].shape == data["t"].shape == data["fake"].shape == (360,), (
-        "rPPG 采样点数应为 30Hz × 12s = 360，实际 {}".format(data["real"].shape)
-    )
+    assert demo.source == "demo" and demo.snr_db > 0, "演示数据应标记来源且 SNR 为正"
+    assert np.allclose(demo.waveform, again.waveform), "固定随机种子下演示波形应可复现"
+
+
+def test_物理破防_演示数据_输出有序异常时间戳():
+    demo = poxiang.physical_module.demo_result()
+
+    assert demo.risk_score >= 55.0, "演示样本应给出高风险判定"
+    assert len(demo.events) >= 3, "演示样本应包含侧脸 / 遮挡 / 跳变三类异常"
+    stamps = [event.t for event in demo.events]
+    assert stamps == sorted(stamps), "异常时间戳应按时间升序"
+    assert all(event.kind and event.detail for event in demo.events), "每条异常需有类型与详情"
+    assert demo.source == "demo"
 
 
 @pytest.mark.parametrize(

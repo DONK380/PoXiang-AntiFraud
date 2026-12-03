@@ -14,7 +14,7 @@
 
 </div>
 
-> **当前进度：v1.0 演示版** — 视觉/信号与 Agent 链路为模拟实现，真实模块见文末 Roadmap。
+> **当前进度：v2.0** — rPPG 频谱分析与 MediaPipe 物理破防已接入真实模块；Agent 蜜罐与 MCP 工具链仍为演示实现，见文末 Roadmap。
 
 ---
 
@@ -158,7 +158,7 @@ streamlit run app.py
 ## 🗺️ 迭代路线图 (Roadmap)
 
 - [x] **v1.0**：完成 Streamlit 暗黑风 MVP 骨架、基础波形展示与 PDF 报告导出
-- [ ] **v2.0**：接入真实 OpenCV + SciPy rPPG 频谱分析与 MediaPipe 物理破防检测
+- [x] **v2.0**：接入真实 OpenCV + SciPy rPPG 频谱分析与 MediaPipe 物理破防检测
 - [ ] **v3.0**：接入 ChromaDB RAG 知识库、LangGraph 蜜罐状态机与 FastMCP 外部工具链
 - [ ] **v4.0**：完善风控数据大屏、架构文档与公网部署上线
 
