@@ -114,7 +114,7 @@ def test_关键文案就位_页面可检索到核心关键词(keyword):
 def test_关键组件就位_rPPG图表与聊天输入存在():
     at = _new_app()
 
-    assert len(at.chat_input) >= 1, "蜜罐反制页缺少接话输入框（chat_input）"
+    assert any(item.key == "hp_chat_manual" for item in at.text_input), "蜜罐反制页缺少接话输入框（hp_chat_manual）"
 
     # v2.0：波形图在分析完成后才渲染，这里走「一键加载演示数据」的真实交互路径
     _find_button(at, "一键加载演示数据").click().run()
@@ -195,6 +195,7 @@ def test_点击生成报告_产出合法PDF字节并出现下载按钮():
     assert len(pdf_bytes) > 5000, "PDF 体积仅 {} 字节，疑似空文件假通过".format(len(pdf_bytes))
     assert pdf_bytes[:5] == b"%PDF-", "PDF 文件头异常：{!r}".format(pdf_bytes[:8])
     assert len(at.download_button) >= 1, "报告生成后未出现 download_button"
+    assert "generate_and_archive_pdf" in _page_text(at), "报告页未展示 MCP 工具归档记录"
 
 
 def test_生成的PDF_结构完整含页数标记与结束符():
@@ -248,6 +249,23 @@ def test_点击一键开启AI替身_不崩溃且进入接管状态():
             len(poxiang.HONEYPOT_SCRIPT), at.session_state["hp_step"]
         )
     )
+
+    text = _page_text(at)
+    assert "MCP LIVE TRACE" in text, "接管后应出现 MCP 协议实时追踪面板"
+    assert "tools/list" in text, "MCP 面板缺少 tools/list 发现记录"
+
+
+def test_长视频_默认只分析前15秒():
+    import inspect
+
+    rppg_sig = inspect.signature(poxiang.rppg_module.analyze_video)
+    assert rppg_sig.parameters["max_seconds"].default == 15.0, "rPPG 默认应只分析前 15 秒"
+    assert rppg_sig.parameters["sample_fps"].default == 30.0, "rPPG 应尽量保持原帧率"
+
+    mp_sig = inspect.signature(poxiang.physical_module.analyze_video)
+    assert mp_sig.parameters["max_seconds"].default == 15.0, "物理破防默认应只分析前 15 秒"
+    sample_fps = mp_sig.parameters["sample_fps"].default
+    assert 10.0 <= sample_fps <= 15.0, "物理破防抽帧应在 10–15 FPS，实际 {}".format(sample_fps)
 
 
 def test_蜜罐推进一步_对话轮次加一():
@@ -339,24 +357,83 @@ def test_物理破防_演示数据_输出有序异常时间戳():
 
 
 @pytest.mark.parametrize(
-    "utterance,expected_index",
+    "utterance,expected",
     [
-        ("您能把卡号再报一遍吗", 0),
-        ("我要转到安全账户吗", 1),
-        ("能不能屏幕共享", 2),
-        ("验证码发到哪个手机", 3),
+        ("我是市公安局经侦支队的，你的账户涉嫌洗钱，要转到安全账户核查", "冒充公检法"),
+        ("我这里有个刷单任务，垫付一单返利 20%", "刷单返利"),
+        ("导师带你炒股，下载内部 APP 入金", "虚假投资理财"),
+        ("我是你领导，在开会不方便接电话，先转一笔保证金", "冒充熟人 / AI 换脸"),
     ],
-    ids=["card_no", "safe_account", "screen_share", "sms_code"],
+    ids=["police", "brushing", "investment", "boss"],
 )
-def test_反制话术_关键词命中预置回复(utterance, expected_index):
-    reply = poxiang._pick_reply(utterance)
+def test_意图识别_命中典型诈骗场景(utterance, expected):
+    intent, confidence = poxiang.honeypot_graph.detect_intent(utterance)
 
-    assert reply == poxiang.CHAT_REPLIES[expected_index][1], (
-        "输入「{}」未命中第 {} 组反制话术，实际返回：{}".format(utterance, expected_index, reply[:40])
+    assert intent == expected, "「{}」被识别为「{}」，期望「{}」".format(utterance[:16], intent, expected)
+    assert confidence >= 0.45, "置信度应高于基线，实际 {:.2f}".format(confidence)
+
+
+def test_实体提取_识别卡号链接与手机号():
+    text = "把 6222 0202 0011 8899 356 转过来，链接 https://pay-verify.top/abc 点开，电话 13800138000"
+    entities = poxiang.honeypot_graph.extract_entities(text)
+
+    assert entities["cards"] == ["6222020200118899356"], "未正确提取银行卡号：{}".format(entities["cards"])
+    assert any("pay-verify.top" in link for link in entities["links"]), "未提取涉诈链接"
+    assert "13800138000" in entities["phones"], "未提取手机号"
+
+
+def test_知识库_覆盖30条以上及要求场景():
+    store = poxiang.rag_store.get_store()
+    stats = store.stats()
+
+    assert stats["documents"] >= 30, "知识库条目应不少于 30 条，实际 {}".format(stats["documents"])
+    for query, keyword in [
+        ("AI 换脸 熟人 视频 借钱", "换脸"),
+        ("老板 财务 转账 保证金", "老板"),
+        ("安全账户 涉案 公检法", "安全账户"),
+        ("刷单 垫付 返利", "刷单"),
+        ("退款 验证码 客服", "验证码"),
+        ("原始股 导师 投资", "投资"),
+    ]:
+        hits = store.search(query, top_k=3)
+        assert hits, "查询「{}」无召回".format(query)
+        blob = " ".join("{}{}".format(hit["scene"], hit["counter"]) for hit in hits)
+        assert keyword in blob, "查询「{}」召回结果未覆盖关键词「{}」".format(query, keyword)
+
+
+def test_MCP工具链_威胁情报与PDF归档():
+    intel = poxiang.mcp_bridge.call_tool("check_threat_intel", {"target": "https://pay-verify.top/login"})
+    assert intel["ok"] and intel["transport"] == "mcp", "威胁情报工具未通过 MCP 协议调用"
+    assert intel["result"]["risk"] in ("high", "medium"), "高危域名应给出中高风险"
+
+    archive = poxiang.mcp_bridge.call_tool(
+        "generate_and_archive_pdf",
+        {
+            "report": {
+                "bpm": 72,
+                "snr_db": 18.4,
+                "risk_score": 57,
+                "verdict": "中风险 · 建议人工复核",
+                "account": "6222020200118899356",
+                "physical_events": [{"t": 3.2, "kind": "大角度侧脸", "detail": "偏航 52°"}],
+            }
+        },
+    )
+    assert archive["ok"], "MCP PDF 工具失败：{}".format(archive.get("error"))
+    payload = archive["result"]
+    assert payload["bytes"] > 4000 and payload["pages"] >= 1
+    assert len(payload["sha256"]) == 64, "SHA-256 指纹长度不正确"
+
+
+def test_蜜罐工作流_输出trace与MCP调用():
+    result = poxiang.honeypot_graph.run_turn(
+        "我是经侦支队的，你的账户涉案，请把钱转到安全账户 6222 0202 0011 8899 356",
+        turn_index=0,
     )
 
-
-def test_反制话术_未命中关键词返回兜底话术():
-    reply = poxiang._pick_reply("今天天气不错，你吃饭了吗")
-
-    assert reply == poxiang.CHAT_DEFAULT, "未命中关键词时应返回兜底话术"
+    assert result["intent"] == "冒充公检法"
+    assert result["entities"]["cards"] == ["6222020200118899356"]
+    tools = [call.get("tool") for call in result["mcp_calls"]]
+    assert "check_threat_intel" in tools, "工作流未调用威胁情报工具"
+    levels = {item["level"] for item in result["trace"]}
+    assert {"GRAPH", "CALL", "RESPONSE"} <= levels, "trace 缺少完整协议往返记录"

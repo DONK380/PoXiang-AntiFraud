@@ -1,0 +1,581 @@
+"""破相 PoXiang · 独立 FastMCP 服务端（v3.0）。
+
+对外暴露 3 个标准 MCP 工具，供 Agent 通过 MCP 协议动态调用：
+
+1. ``send_emergency_alert``   —— 向飞书 / 钉钉 / 企业微信机器人推送真实告警
+2. ``check_threat_intel``     —— 涉诈卡号 / 链接的外部威胁情报校验（内置特征 + 模拟情报）
+3. ``generate_and_archive_pdf`` —— 生成带 SHA-256 指纹的司法级 PDF 并归档
+
+独立运行：
+    python modules/mcp/mcp_server.py          # stdio 传输，可被任意 MCP Client 接入
+
+安全红线：本文件不含任何 API Key / Webhook 地址；Webhook 由调用方在运行时传入。
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import io
+import ipaddress
+import json
+import re
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+from urllib.parse import urlparse
+
+try:
+    import requests
+except Exception:  # pragma: no cover
+    requests = None  # type: ignore[assignment]
+
+try:
+    from fastmcp import FastMCP
+
+    FASTMCP_AVAILABLE = True
+except Exception as exc:  # pragma: no cover - 仅依赖缺失时触发
+    FASTMCP_AVAILABLE = False
+    _FASTMCP_ERROR = "{}: {}".format(type(exc).__name__, exc)
+
+    class FastMCP:  # type: ignore[no-redef]
+        """最小占位实现：保证模块可被导入，工具仍可按普通函数调用。"""
+
+        def __init__(self, *args, **kwargs) -> None:
+            self.name = args[0] if args else "poxiang"
+
+        def tool(self, *args, **kwargs):
+            def decorator(func):
+                return func
+
+            return decorator
+
+        def run(self, *args, **kwargs):
+            raise RuntimeError("fastmcp 未安装，无法启动 MCP 服务端：" + _FASTMCP_ERROR)
+
+
+try:
+    from reportlab.lib import colors as rl_colors
+    from reportlab.lib.enums import TA_RIGHT
+    from reportlab.lib.pagesizes import A4
+    from reportlab.lib.styles import ParagraphStyle
+    from reportlab.pdfbase import pdfmetrics
+    from reportlab.pdfbase.cidfonts import UnicodeCIDFont
+    from reportlab.pdfgen import canvas as rl_canvas
+    from reportlab.platypus import HRFlowable, KeepTogether, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+
+    REPORTLAB_AVAILABLE = True
+except Exception:  # pragma: no cover
+    REPORTLAB_AVAILABLE = False
+
+TZ8 = timezone(timedelta(hours=8))
+CJK_FONT = "STSong-Light"
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+EVIDENCE_DIR = PROJECT_ROOT / "evidence"
+
+RISK_LEVELS = {"low", "medium", "high", "critical"}
+SHORTENERS = {"t.cn", "bit.ly", "dwz.cn", "url.cn", "suo.im", "tinyurl.com", "goo.gl"}
+HIGH_RISK_TLDS = {"top", "xyz", "vip", "cc", "buzz", "work", "link", "live", "club", "shop"}
+
+mcp = FastMCP("PoXiang Anti-Fraud Toolkit")
+
+
+# ---------------------------------------------------------------------------
+# 通用工具
+# ---------------------------------------------------------------------------
+
+
+def _now() -> datetime:
+    return datetime.now(TZ8)
+
+
+def _mask_account(target: str) -> str:
+    digits = re.sub(r"\D", "", target or "")
+    if len(digits) >= 12:
+        return "{} **** **** {}".format(digits[:4], digits[-4:])
+    if len(target) > 48:
+        return target[:45] + "…"
+    return target
+
+
+def _is_public_http_url(url: str) -> tuple:
+    """基础校验：只允许 http(s)，且不允许指向内网 / 本机，避免 SSRF。"""
+    try:
+        parsed = urlparse(url)
+    except Exception:
+        return False, "URL 无法解析"
+    if parsed.scheme not in ("http", "https"):
+        return False, "仅支持 http/https"
+    host = (parsed.hostname or "").strip()
+    if not host:
+        return False, "缺少主机名"
+    if host in ("localhost", "localhost.localdomain"):
+        return False, "不允许指向本机"
+    if re.match(r"^(127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)", host):
+        return False, "不允许指向内网地址"
+    try:
+        if ipaddress.ip_address(host).is_private:
+            return False, "不允许指向内网地址"
+    except ValueError:
+        pass
+    return True, "ok"
+
+
+def _detect_channel(url: str) -> str:
+    host = (urlparse(url).hostname or "").lower()
+    if "feishu" in host or "larksuite" in host:
+        return "feishu"
+    if "dingtalk" in host:
+        return "dingtalk"
+    if "weixin" in host or "wecom" in host:
+        return "wecom"
+    return "generic"
+
+
+def _build_payload(channel: str, text: str) -> Dict:
+    if channel == "feishu":
+        return {"msg_type": "text", "content": {"text": text}}
+    if channel == "dingtalk":
+        return {"msgtype": "text", "text": {"content": text}}
+    if channel == "wecom":
+        return {"msgtype": "text", "text": {"content": text}}
+    return {"text": text}
+
+
+# ---------------------------------------------------------------------------
+# 工具 1：紧急告警
+# ---------------------------------------------------------------------------
+
+
+def _send_emergency_alert(
+    risk_level: str,
+    account: str,
+    webhook_url: str = "",
+    context: str = "",
+) -> Dict:
+    level = (risk_level or "high").lower()
+    if level not in RISK_LEVELS:
+        level = "high"
+
+    masked = _mask_account(account)
+    text = (
+        "【破相 PoXiang 反诈告警】\n"
+        "风险等级：{}\n"
+        "涉诈账号：{}\n"
+        "场景：{}\n"
+        "时间：{}\n"
+        "处置建议：立即联系开户行冻结，并同步属地反诈中心。".format(
+            level.upper(), masked, (context or "AI 蜜罐会话命中高危特征")[:120], _now().strftime("%Y-%m-%d %H:%M:%S")
+        )
+    )
+
+    if not (webhook_url or "").strip():
+        return {
+            "status": "simulated",
+            "ok": True,
+            "simulated": True,
+            "channel": "none",
+            "risk_level": level,
+            "account_masked": masked,
+            "message": text,
+            "detail": "未配置 Webhook，已模拟发送成功（演示模式）",
+        }
+
+    allowed, reason = _is_public_http_url(webhook_url.strip())
+    if not allowed:
+        return {
+            "status": "failed",
+            "ok": False,
+            "simulated": False,
+            "channel": "invalid",
+            "error": "Webhook 校验未通过：{}".format(reason),
+        }
+    if requests is None:
+        return {"status": "failed", "ok": False, "error": "requests 未安装，无法发送 HTTP 告警"}
+
+    channel = _detect_channel(webhook_url)
+    payload = _build_payload(channel, text)
+    started = _now()
+    try:
+        resp = requests.post(webhook_url.strip(), json=payload, timeout=6.0)
+        elapsed = int((_now() - started).total_seconds() * 1000)
+        ok = 200 <= resp.status_code < 300
+        return {
+            "status": "sent" if ok else "failed",
+            "ok": ok,
+            "simulated": False,
+            "channel": channel,
+            "http_status": resp.status_code,
+            "elapsed_ms": elapsed,
+            "account_masked": masked,
+            "detail": resp.text[:180] if resp.text else "",
+        }
+    except Exception as exc:
+        return {
+            "status": "failed",
+            "ok": False,
+            "simulated": False,
+            "channel": channel,
+            "error": "{}: {}".format(type(exc).__name__, exc),
+        }
+
+
+# ---------------------------------------------------------------------------
+# 工具 2：威胁情报校验
+# ---------------------------------------------------------------------------
+
+
+def _classify_target(target: str) -> str:
+    value = (target or "").strip()
+    if re.fullmatch(r"https?://\S+", value, re.IGNORECASE) or re.search(r"\.[a-z]{2,}", value, re.I):
+        return "url"
+    digits = re.sub(r"\D", "", value)
+    if 16 <= len(digits) <= 19:
+        return "bank_card"
+    if re.fullmatch(r"1[3-9]\d{9}", digits):
+        return "phone"
+    return "unknown"
+
+
+def _check_threat_intel(target: str) -> Dict:
+    value = (target or "").strip()
+    if not value:
+        return {"ok": False, "status": "failed", "error": "target 不能为空"}
+
+    kind = _classify_target(value)
+    signals: List[str] = []
+    score = 20.0
+
+    if kind == "url":
+        parsed = urlparse(value if "://" in value else "http://" + value)
+        host = (parsed.hostname or "").lower()
+        tld = host.rsplit(".", 1)[-1] if "." in host else ""
+        if parsed.scheme == "http":
+            signals.append("使用明文 HTTP，无传输加密")
+            score += 15
+        if tld in HIGH_RISK_TLDS:
+            signals.append("高危顶级域 .{}（诈骗站群常用）".format(tld))
+            score += 25
+        if host in SHORTENERS:
+            signals.append("短链跳转，真实落地页不可见")
+            score += 20
+        if host.startswith("xn--") or ".xn--" in host:
+            signals.append("Punycode 同形字域名，疑似仿冒")
+            score += 25
+        if re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}", host):
+            signals.append("直接使用 IP 地址，无备案域名")
+            score += 25
+        if len(parsed.path) > 60 or re.search(r"[a-z0-9]{24,}", parsed.path):
+            signals.append("路径为长随机串，疑似一次性钓鱼页")
+            score += 10
+        if not signals:
+            signals.append("未命中高危域名特征")
+    elif kind == "bank_card":
+        digits = re.sub(r"\D", "", value)
+        if digits.startswith(("6222020200", "621700", "622848")):
+            signals.append("卡号命中涉诈样本库前缀（模拟）")
+            score += 45
+        if len(set(digits)) <= 4:
+            signals.append("卡号数字重复度异常，疑似测试号")
+            score += 10
+        if not signals:
+            signals.append("未见公开涉诈标记，建议结合开户行核验")
+    elif kind == "phone":
+        signals.append("号码未在公开黑名单命中，建议二次回拨核实")
+    else:
+        signals.append("无法识别的目标类型，按低置信处理")
+
+    # 模拟外部情报：用稳定哈希生成举报数 / 首报时间，保证可复现
+    digest = hashlib.sha256(value.encode("utf-8")).hexdigest()
+    reports = int(digest[:4], 16) % 900 + 20
+    score = min(98.0, score + (reports / 100.0))
+    risk = "high" if score >= 70 else ("medium" if score >= 40 else "low")
+
+    return {
+        "ok": True,
+        "status": "ok",
+        "target_masked": _mask_account(value),
+        "type": kind,
+        "risk": risk,
+        "score": round(score, 1),
+        "signals": signals,
+        "intel": {
+            "source": "builtin-rules + simulated-feed",
+            "reports_30d": reports,
+            "first_seen": (_now() - timedelta(days=int(digest[4:6], 16) % 90 + 3)).strftime("%Y-%m-%d"),
+            "blacklist_hit": risk == "high",
+        },
+        "checked_at": _now().strftime("%Y-%m-%d %H:%M:%S"),
+    }
+
+
+# ---------------------------------------------------------------------------
+# 工具 3：生成并归档司法级 PDF
+# ---------------------------------------------------------------------------
+
+
+class _NumberedCanvas(rl_canvas.Canvas if REPORTLAB_AVAILABLE else object):
+    """两遍渲染，实现「第 X 页 · 共 Y 页」。"""
+
+    def __init__(self, *args, **kwargs):
+        rl_canvas.Canvas.__init__(self, *args, **kwargs)
+        self._saved = []
+
+    def showPage(self):  # noqa: N802
+        self._saved.append(dict(self.__dict__))
+        self._startPage()
+
+    def save(self):
+        total = len(self._saved)
+        for state in self._saved:
+            self.__dict__.update(state)
+            self._draw_footer(total)
+            rl_canvas.Canvas.showPage(self)
+        rl_canvas.Canvas.save(self)
+
+    def _draw_footer(self, total: int) -> None:
+        self.setFont(CJK_FONT, 8)
+        self.setFillColor(rl_colors.HexColor("#7A8798"))
+        self.drawString(42, 26, "PoXiang · 破相 AIGC 反诈防御系统")
+        self.drawRightString(A4[0] - 42, 26, "第 {} 页 · 共 {} 页".format(self._pageNumber, total))
+
+
+def _styles() -> Dict[str, ParagraphStyle]:
+    base = ParagraphStyle(
+        "px-base", fontName=CJK_FONT, fontSize=9.5, leading=15.5,
+        textColor=rl_colors.HexColor("#1B2430"), wordWrap="CJK",
+    )
+    return {
+        "base": base,
+        "title": ParagraphStyle("px-title", parent=base, fontSize=19, leading=25, textColor=rl_colors.HexColor("#0B1420")),
+        "conf": ParagraphStyle("px-conf", parent=base, fontSize=8, leading=11, alignment=TA_RIGHT, textColor=rl_colors.HexColor("#8894A3")),
+        "meta": ParagraphStyle("px-meta", parent=base, fontSize=8.6, leading=14, textColor=rl_colors.HexColor("#55677A")),
+        "h2": ParagraphStyle("px-h2", parent=base, fontSize=11.5, leading=18, textColor=rl_colors.HexColor("#00707F"), spaceBefore=12, spaceAfter=6),
+        "cell": ParagraphStyle("px-cell", parent=base, fontSize=8.6, leading=13.5),
+        "head": ParagraphStyle("px-head", parent=base, fontSize=8.6, leading=13.5, textColor=rl_colors.HexColor("#EAF7FF")),
+        "sign": ParagraphStyle("px-sign", parent=base, fontSize=9.2, leading=22),
+    }
+
+
+def _cell(text: Any, styles: Dict, head: bool = False) -> Paragraph:
+    return Paragraph(str(text), styles["head"] if head else styles["cell"])
+
+
+def _table(rows: List[List[Any]], widths: List[float]) -> Table:
+    table = Table(rows, colWidths=widths, hAlign="LEFT")
+    table.setStyle(
+        TableStyle(
+            [
+                ("FONTNAME", (0, 0), (-1, -1), CJK_FONT),
+                ("FONTSIZE", (0, 0), (-1, -1), 8.6),
+                ("TEXTCOLOR", (0, 0), (-1, -1), rl_colors.HexColor("#1B2430")),
+                ("GRID", (0, 0), (-1, -1), 0.4, rl_colors.HexColor("#C9D6E3")),
+                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                ("BACKGROUND", (0, 0), (-1, 0), rl_colors.HexColor("#0B1420")),
+                ("TEXTCOLOR", (0, 0), (-1, 0), rl_colors.HexColor("#7FE9FB")),
+                ("TOPPADDING", (0, 0), (-1, -1), 6),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+                ("LEFTPADDING", (0, 0), (-1, -1), 8),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 8),
+            ]
+        )
+    )
+    return table
+
+
+def _generate_and_archive_pdf(report: Dict) -> Dict:
+    if not REPORTLAB_AVAILABLE:
+        return {"ok": False, "status": "failed", "error": "reportlab 不可用，无法生成 PDF"}
+
+    payload = report or {}
+    pdfmetrics.registerFont(UnicodeCIDFont(CJK_FONT))
+    styles = _styles()
+
+    now = _now()
+    report_id = payload.get("report_id") or "PX-{}-{:04X}".format(now.strftime("%Y%m%d"), abs(hash(str(payload))) % 0xFFFF)
+    generated_at = payload.get("generated_at") or now.strftime("%Y-%m-%d %H:%M:%S") + " UTC+8"
+    bpm = float(payload.get("bpm") or 0.0)
+    snr = float(payload.get("snr_db") or 0.0)
+    risk = payload.get("risk_score", 0)
+    verdict = payload.get("verdict", "未提供综合判定")
+    account = payload.get("account", "")
+    holder = payload.get("holder", "")
+    bank = payload.get("bank", "")
+    events = payload.get("physical_events") or []
+    data_source = payload.get("data_source", "内置演示数据")
+
+    canonical = json.dumps(
+        {
+            "report_id": report_id,
+            "generated_at": generated_at,
+            "bpm": bpm,
+            "snr_db": snr,
+            "risk_score": risk,
+            "account": _mask_account(account),
+            "events": [e.get("t") for e in events],
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+    )
+    payload_hash = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+    buf = io.BytesIO()
+    doc = SimpleDocTemplate(
+        buf, pagesize=A4, leftMargin=42, rightMargin=42, topMargin=50, bottomMargin=56,
+        title="破相 PoXiang 司法级电子证据举证报告", author="PoXiang MCP Server",
+    )
+    page_w = A4[0] - 84
+    story: List[Any] = []
+
+    story.append(Paragraph("POXIANG · CONFIDENTIAL", styles["conf"]))
+    story.append(Spacer(1, 6))
+    story.append(Paragraph("司法级电子证据举证报告", styles["title"]))
+    story.append(Spacer(1, 6))
+    story.append(Paragraph("报告编号：{}　　生成时间：{}　　签发：PoXiang MCP Server".format(report_id, generated_at), styles["meta"]))
+    story.append(HRFlowable(width="100%", thickness=1.2, color=rl_colors.HexColor("#00A9C0"), spaceBefore=6, spaceAfter=4))
+
+    story.append(KeepTogether([
+        Paragraph("一、案件摘要", styles["h2"]),
+        _table([
+            [_cell("项目", styles, True), _cell("内容", styles, True)],
+            [_cell("检材来源", styles), _cell(data_source, styles)],
+            [_cell("分析引擎", styles), _cell("PoXiang v3.0 · rPPG + MediaPipe + MCP 工具链", styles)],
+            [_cell("取证时间", styles), _cell(generated_at, styles)],
+        ], [86, page_w - 86]),
+    ]))
+
+    story.append(KeepTogether([
+        Paragraph("二、生物信号活体鉴伪", styles["h2"]),
+        _table([
+            [_cell("检测项", styles, True), _cell("观测值", styles, True), _cell("判定", styles, True)],
+            [_cell("心率（rPPG 频谱）", styles), _cell("{:.0f} BPM".format(bpm), styles), _cell("生理区间内" if 40 <= bpm <= 180 else "异常", styles)],
+            [_cell("信噪比（SNR）", styles), _cell("{:.1f} dB".format(snr), styles), _cell("信号可用" if snr >= 3 else "噪声偏高", styles)],
+            [_cell("综合风险", styles), _cell("{}/100".format(risk), styles), _cell(verdict, styles)],
+        ], [150, 150, page_w - 300]),
+    ]))
+
+    event_rows = [[_cell("时间", styles, True), _cell("异常类型", styles, True), _cell("详情", styles, True)]]
+    if events:
+        for item in events[:8]:
+            event_rows.append([
+                _cell("{:.1f}s".format(float(item.get("t", 0))), styles),
+                _cell(item.get("kind", ""), styles),
+                _cell(item.get("detail", ""), styles),
+            ])
+    else:
+        event_rows.append([_cell("--", styles), _cell("未检出", styles), _cell("本次会话未记录物理破防异常", styles)])
+    story.append(KeepTogether([
+        Paragraph("三、物理破防异常时间戳", styles["h2"]),
+        _table(event_rows, [58, 110, page_w - 168]),
+    ]))
+
+    story.append(KeepTogether([
+        Paragraph("四、涉诈账号情报", styles["h2"]),
+        _table([
+            [_cell("字段", styles, True), _cell("值", styles, True)],
+            [_cell("收款账号", styles), _cell(_mask_account(account) if account else "未提取", styles)],
+            [_cell("户名", styles), _cell(holder or "待核实", styles)],
+            [_cell("开户行", styles), _cell(bank or "待核实", styles)],
+            [_cell("处置建议", styles), _cell("移交属地反诈中心，同步开户行冻结", styles)],
+        ], [86, page_w - 86]),
+    ]))
+
+    story.append(KeepTogether([
+        Paragraph("五、证据链与完整性", styles["h2"]),
+        _table([
+            [_cell("证据编号", styles, True), _cell("类型", styles, True), _cell("哈希指纹（SHA-256 前 16 位）", styles, True), _cell("状态", styles, True)],
+            [_cell("BX-01", styles), _cell("报告要素摘要", styles), _cell(payload_hash[:16], styles), _cell("已固化", styles)],
+            [_cell("BX-02", styles), _cell("物理异常时间戳", styles), _cell(hashlib.sha256(json.dumps(events, default=str).encode()).hexdigest()[:16], styles), _cell("已固化", styles)],
+            [_cell("BX-03", styles), _cell("涉诈账号情报", styles), _cell(hashlib.sha256((account or "none").encode()).hexdigest()[:16], styles), _cell("已固化", styles)],
+        ], [58, 118, 200, page_w - 376]),
+        Spacer(1, 6),
+        Paragraph("报告要素哈希（SHA-256）：{}".format(payload_hash), styles["meta"]),
+    ]))
+
+    story.append(KeepTogether([
+        Paragraph("六、声明", styles["h2"]),
+        Paragraph("1. 本报告由 PoXiang MCP Server 通过标准 MCP 协议生成，报告要素经 SHA-256 固化，任一字段改动将导致指纹不一致。", styles["base"]),
+        Paragraph("2. 报告数据来源于本地鉴伪模块与蜜罐会话记录，模拟情报仅用于演示，不构成法律意见。", styles["base"]),
+        Paragraph("3. 正式提交司法机关时，应同时移交原始视频、完整通话录音与 MCP 调用日志。", styles["base"]),
+        Spacer(1, 16),
+        Paragraph("取证人员：________________　　审核人：________________　　日期：________________", styles["sign"]),
+    ]))
+
+    doc.build(story, canvasmaker=_NumberedCanvas)
+    data = buf.getvalue()
+
+    EVIDENCE_DIR.mkdir(parents=True, exist_ok=True)
+    file_name = "PoXiang_MCP_{}_{}.pdf".format(now.strftime("%Y%m%d_%H%M%S"), report_id.split("-")[-1])
+    target = EVIDENCE_DIR / file_name
+    target.write_bytes(data)
+
+    return {
+        "ok": True,
+        "status": "archived",
+        "report_id": report_id,
+        "file": "evidence/{}".format(file_name),
+        "abs_path": str(target),
+        "sha256": hashlib.sha256(data).hexdigest(),
+        "payload_hash": payload_hash,
+        "bytes": len(data),
+        "pages": data.count(b"/Type /Page") - data.count(b"/Type /Pages"),
+        "pdf_base64": base64.b64encode(data).decode("ascii"),
+    }
+
+
+# ---------------------------------------------------------------------------
+# MCP 工具注册
+# ---------------------------------------------------------------------------
+
+
+@mcp.tool()
+def send_emergency_alert(risk_level: str, account: str, webhook_url: str = "", context: str = "") -> Dict:
+    """向外部 Webhook（飞书/钉钉/企业微信机器人）推送涉诈账号紧急告警。
+
+    Args:
+        risk_level: 风险等级，low / medium / high / critical
+        account: 涉诈银行卡号、收款账号或钓鱼链接
+        webhook_url: 机器人 Webhook 地址；留空则走模拟发送
+        context: 触发场景说明
+    """
+    return _send_emergency_alert(risk_level, account, webhook_url, context)
+
+
+@mcp.tool()
+def check_threat_intel(target: str) -> Dict:
+    """校验涉诈链接/银行卡的外部威胁情报（内置高危特征 + 模拟情报源）。
+
+    Args:
+        target: 待校验的银行卡号、链接或手机号
+    """
+    return _check_threat_intel(target)
+
+
+@mcp.tool()
+def generate_and_archive_pdf(report: Dict) -> Dict:
+    """汇总 rPPG 结论、物理破防时间戳与涉诈账号，生成并归档带 SHA-256 指纹的 PDF。
+
+    Args:
+        report: 报告要素字典，支持 bpm / snr_db / risk_score / verdict / physical_events / account 等字段
+    """
+    return _generate_and_archive_pdf(report)
+
+
+TOOL_FUNCS = {
+    "send_emergency_alert": _send_emergency_alert,
+    "check_threat_intel": _check_threat_intel,
+    "generate_and_archive_pdf": _generate_and_archive_pdf,
+}
+
+
+def tool_catalog() -> List[Dict]:
+    """静态工具清单（供前端展示 MCP 工具发现结果）。"""
+    return [
+        {"name": "send_emergency_alert", "description": "外部 Webhook 紧急告警（飞书/钉钉/企微）", "params": ["risk_level", "account", "webhook_url", "context"]},
+        {"name": "check_threat_intel", "description": "涉诈账号 / 链接威胁情报校验", "params": ["target"]},
+        {"name": "generate_and_archive_pdf", "description": "司法级 PDF 生成与 SHA-256 归档", "params": ["report"]},
+    ]
+
+
+if __name__ == "__main__":
+    mcp.run()

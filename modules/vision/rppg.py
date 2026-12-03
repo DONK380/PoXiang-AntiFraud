@@ -38,6 +38,8 @@ LOW_HZ = 0.7
 HIGH_HZ = 3.0
 MIN_DURATION_S = 3.0
 MIN_VALID_SAMPLES = 30
+MAX_ANALYZE_SECONDS = 15.0  # 云端 CPU 友好：超过 15 秒只分析前 15 秒
+_ROI_LABELS = {"forehead": "额头", "left_cheek": "左脸颊", "right_cheek": "右脸颊"}
 
 
 class RppgError(RuntimeError):
@@ -60,6 +62,8 @@ class RppgResult:
     quality: float
     roi: str = "额头 + 双脸颊"
     source: str = "video"
+    truncated: bool = False
+    source_duration: float = 0.0
     warnings: list = field(default_factory=list)
 
     def to_summary(self) -> dict:
@@ -183,28 +187,27 @@ def _materialize(source: Union[str, Path, bytes, bytearray]) -> tuple:
     return str(path), False
 
 
-def _rois_for_box(x: int, y: int, w: int, h: int) -> list:
-    """额头 + 左右脸颊三块 ROI（按人脸框比例）。"""
-    boxes = [
-        (x + int(0.20 * w), y + int(0.08 * h), int(0.60 * w), int(0.20 * h)),  # 额头
-        (x + int(0.12 * w), y + int(0.55 * h), int(0.24 * w), int(0.26 * h)),  # 左脸颊
-        (x + int(0.64 * w), y + int(0.55 * h), int(0.24 * w), int(0.26 * h)),  # 右脸颊
-    ]
-    return [b for b in boxes if b[2] > 4 and b[3] > 4]
+def _roi_boxes(x: int, y: int, w: int, h: int) -> dict:
+    """额头 + 左右脸颊三块 ROI（按人脸框比例，额头下移以避开刘海）。"""
+    return {
+        "forehead": (x + int(0.22 * w), y + int(0.12 * h), int(0.56 * w), int(0.18 * h)),
+        "left_cheek": (x + int(0.12 * w), y + int(0.55 * h), int(0.24 * w), int(0.26 * h)),
+        "right_cheek": (x + int(0.64 * w), y + int(0.55 * h), int(0.24 * w), int(0.26 * h)),
+    }
 
 
 def analyze_video(
     source: Union[str, Path, bytes, bytearray],
-    sample_fps: float = 15.0,
-    max_seconds: float = 30.0,
+    sample_fps: float = 30.0,
+    max_seconds: float = MAX_ANALYZE_SECONDS,
     progress: Optional[Callable[[float], None]] = None,
 ) -> RppgResult:
     """对视频做 rPPG 分析。
 
     Args:
         source: 视频路径或字节流（Streamlit UploadedFile 用 ``.getvalue()``）。
-        sample_fps: 采样帧率，默认 15（足够覆盖 3 Hz 心率且速度可控）。
-        max_seconds: 最多分析前 N 秒，默认 30。
+        sample_fps: 采样帧率，默认 30（尽量保持原帧率以保证心率精度）。
+        max_seconds: 最多分析前 N 秒，默认 15（长视频自动截断，适配云端 CPU）。
         progress: 进度回调，入参 0.0–1.0。
 
     Raises:
@@ -239,7 +242,9 @@ def analyze_video(
         if face_cascade.empty():
             raise RppgError("人脸检测模型加载失败（OpenCV cascade 缺失）")
 
-        values, stamps, face_flags = [], [], []
+        roi_names = ("forehead", "left_cheek", "right_cheek")
+        roi_frames = {name: [] for name in roi_names}
+        stamps = []
         frame_idx = 0
         analyzed = 0
 
@@ -263,22 +268,21 @@ def analyze_video(
                 gray, scaleFactor=1.1, minNeighbors=5, minSize=(60, 60)
             )
 
-            stamp = frame_idx / src_fps
+            stamps.append(frame_idx / src_fps)
+            boxes = None
             if len(faces) > 0:
                 x, y, w, h = max(faces, key=lambda b: int(b[2]) * int(b[3]))
-                g_means = []
-                for rx, ry, rw, rh in _rois_for_box(int(x), int(y), int(w), int(h)):
-                    roi = small[ry : ry + rh, rx : rx + rw]
-                    if roi.size:
-                        g_means.append(float(np.mean(roi[:, :, 1])))
-                if g_means:
-                    values.append(float(np.mean(g_means)))
-                    stamps.append(stamp)
-                    face_flags.append(True)
-                else:
-                    face_flags.append(False)
-            else:
-                face_flags.append(False)
+                boxes = _roi_boxes(int(x), int(y), int(w), int(h))
+
+            for name in roi_names:
+                value = np.nan
+                if boxes is not None and name in boxes:
+                    rx, ry, rw, rh = boxes[name]
+                    if rw > 4 and rh > 4:
+                        roi = small[ry : ry + rh, rx : rx + rw]
+                        if roi.size:
+                            value = float(np.mean(roi[:, :, 1]))
+                roi_frames[name].append(value)
 
             frame_idx += 1
             if progress and analyzed % 15 == 0 and total_frames:
@@ -295,61 +299,81 @@ def analyze_video(
             except OSError:
                 pass
 
-    face_ratio = len(values) / float(analyzed) if analyzed else 0.0
-    if len(values) < MIN_VALID_SAMPLES:
+    stamps_arr = np.asarray(stamps, dtype=np.float64)
+    detected = np.zeros(stamps_arr.size, dtype=bool)
+    for name in roi_names:
+        detected |= ~np.isnan(np.asarray(roi_frames[name], dtype=np.float64))
+    face_ratio = float(detected.mean()) if detected.size else 0.0
+
+    if face_ratio < 0.3:
+        raise RppgError("人脸出现比例过低（{:.0%}），无法提取连续脉搏信号".format(face_ratio))
+
+    candidates = []
+    for name in roi_names:
+        series = np.asarray(roi_frames[name], dtype=np.float64)
+        mask = ~np.isnan(series)
+        if int(mask.sum()) < MIN_VALID_SAMPLES:
+            continue
+        ts = stamps_arr[mask]
+        vals = series[mask]
+        if ts[-1] - ts[0] < MIN_DURATION_S:
+            continue
+        grid_i = np.arange(ts[0], ts[-1], 1.0 / eff_fps)
+        interp = np.interp(grid_i, ts, vals)
+        wave = _normalize(bandpass_filter(sp_signal.detrend(interp), eff_fps))
+        try:
+            bpm_i, snr_i, _ = compute_bpm(wave, eff_fps)
+        except RppgError:
+            continue
+        candidates.append({"name": name, "bpm": bpm_i, "snr": snr_i, "t": grid_i, "wave": wave})
+
+    if not candidates:
         raise RppgError(
             "未检测到稳定人脸（有效帧 {}/{}）。请使用正脸、光线均匀、单人出镜的视频".format(
-                len(values), analyzed
+                int(detected.sum()), analyzed
             )
         )
-    if face_ratio < 0.3:
-        raise RppgError(
-            "人脸出现比例过低（{:.0%}），无法提取连续脉搏信号".format(face_ratio)
-        )
 
-    raw = np.asarray(values, dtype=np.float64)
-    ts = np.asarray(stamps, dtype=np.float64)
-    order = np.argsort(ts)
-    raw, ts = raw[order], ts[order]
-
-    if ts[-1] - ts[0] < MIN_DURATION_S:
-        raise RppgError(
-            "有效人脸画面仅 {:.1f} 秒，不足 {:.0f} 秒".format(ts[-1] - ts[0], MIN_DURATION_S)
-        )
-
-    uniform_t = np.arange(ts[0], ts[-1], 1.0 / eff_fps)
-    uniform_v = np.interp(uniform_t, ts, raw)
-
-    detrended = sp_signal.detrend(uniform_v)
-    filtered = bandpass_filter(detrended, eff_fps)
-    filtered = _normalize(filtered)
-
-    bpm, snr_db, _ = compute_bpm(filtered, eff_fps)
+    # 三块 ROI 各自独立解算，取信噪比最高者，避免额头刘海/运动伪影拖累整体
+    best = max(candidates, key=lambda item: item["snr"])
+    bpm, snr_db = float(best["bpm"]), float(best["snr"])
     if not (40.0 <= bpm <= 180.0):
         raise RppgError("频谱峰值异常（{:.0f} BPM），疑似画面抖动或光照剧变".format(bpm))
 
+    roi_label = _ROI_LABELS.get(best["name"], best["name"])
     quality = 0.55 * face_ratio + 0.45 * float(np.clip((snr_db + 5.0) / 30.0, 0.0, 1.0))
     warnings = []
     if face_ratio < 0.75:
         warnings.append("人脸出现比例偏低（{:.0%}），结果置信度受影响".format(face_ratio))
     if snr_db < 3.0:
         warnings.append("信噪比偏低（{:.1f} dB），建议在稳定光照下重拍".format(snr_db))
+    if len(candidates) > 1:
+        others = "、".join(
+            "{} {:.0f}BPM/{:.1f}dB".format(_ROI_LABELS.get(c["name"], c["name"]), c["bpm"], c["snr"])
+            for c in candidates
+            if c["name"] != best["name"]
+        )
+        warnings.append("三块 ROI 独立解算，采用{}（SNR 最高）；对照 {}".format(roi_label, others))
 
     if progress:
         progress(1.0)
 
+    grid = best["t"]
     return RppgResult(
-        bpm=float(bpm),
-        snr_db=float(snr_db),
-        waveform=filtered,
-        reference=_build_reference(uniform_t, bpm),
-        times=uniform_t - uniform_t[0],
+        bpm=bpm,
+        snr_db=snr_db,
+        waveform=best["wave"],
+        reference=_build_reference(grid, bpm),
+        times=grid - grid[0],
         fps=float(eff_fps),
-        duration=float(uniform_t[-1] - uniform_t[0]),
+        duration=float(grid[-1] - grid[0]),
         frames_analyzed=int(analyzed),
         face_ratio=float(face_ratio),
         quality=float(np.clip(quality, 0.0, 1.0)),
+        roi=roi_label,
         source="video",
+        truncated=bool(duration and duration > max_seconds + 0.1),
+        source_duration=float(duration or 0.0),
         warnings=warnings,
     )
 

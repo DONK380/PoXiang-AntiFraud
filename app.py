@@ -10,17 +10,35 @@
 
 from __future__ import annotations
 
+import sys
+
+# 【云端部署防报错】Streamlit Cloud 等 Linux 容器的自带 SQLite 版本偏低，
+# ChromaDB 1.x 需要 >= 3.35，这里在导入任何第三方库之前用 pysqlite3 顶替标准库实现。
+if sys.platform.startswith("linux"):
+    try:  # pragma: no cover - 仅在 Linux 触发
+        import pysqlite3  # type: ignore
+
+        sys.modules["sqlite3"] = pysqlite3
+    except Exception:
+        pass
+
+import base64
 import hashlib
 import html
 import io
 import json
+import os
 import random
+import time
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import numpy as np
 import plotly.graph_objects as go
 import streamlit as st
 
+from modules.agent import honeypot_graph, rag_store
+from modules.mcp import bridge as mcp_bridge
 from modules.vision import mediapipe_check as physical_module
 from modules.vision import rppg as rppg_module
 
@@ -114,14 +132,7 @@ HONEYPOT_SCRIPT = [
     },
 ]
 
-# 握手话术：输入关键词 → 预置回复
-CHAT_REPLIES = [
-    (("卡号", "账号", "卡"), "我这边信号断断续续的，您能把卡号再念一遍吗？我怕记错一位就转到别人账上了。"),
-    (("安全账户", "转账", "汇款", "转了"), "那我转过去之后怎么确认到账呢？万一没到账，我找谁说去呀。"),
-    (("屏幕共享", "共享", "远程"), "屏幕共享我这边不太会弄，能不能先加个微信？我把回单截图发给您更方便。"),
-    (("密码", "验证码"), "验证码我这边没收到呀，是不是运营商的问题？您再说一遍要发到哪个手机号？"),
-]
-CHAT_DEFAULT = "嗯嗯，我记下来了。不过您刚说的我有点没听清，能再说一遍吗？我这边信号一直不太好。"
+# 蜜罐话术改由 modules/agent 的 ChromaDB 知识库 + LangGraph 工作流生成，此处不再内置关键词回复表。
 
 
 # ---------------------------------------------------------------------------
@@ -404,6 +415,34 @@ header[data-testid="stHeader"]{background:transparent;}
 [data-testid="stChatInput"]{border:1px solid rgba(0,229,255,.26);border-radius:14px;background:rgba(11,20,32,.7);}
 .stTextInput>div>div>input{background:rgba(11,20,32,.85);color:#E6F1FF;border:1px solid rgba(0,229,255,.24);border-radius:10px;}
 .stTextInput label{color:#7E94A8;}
+
+/* ---- MCP 终端追踪 ---- */
+.px-term{
+  border:1px solid rgba(0,229,255,.22);border-radius:12px;background:#04070C;overflow:hidden;
+  box-shadow:0 18px 40px rgba(0,0,0,.45),0 0 30px rgba(0,229,255,.05) inset;
+}
+.px-term-bar{
+  display:flex;align-items:center;gap:8px;padding:8px 12px;border-bottom:1px solid rgba(0,229,255,.16);
+  background:linear-gradient(90deg,rgba(0,229,255,.10),rgba(7,12,21,.2));
+  font-family:var(--px-mono);font-size:11px;letter-spacing:.12em;color:#7FE9FB;
+}
+.px-term-dots{display:flex;gap:5px;margin-right:6px;}
+.px-term-dots i{width:8px;height:8px;border-radius:50%;display:block;background:#FF2E63;opacity:.85;}
+.px-term-dots i:nth-child(2){background:#FFC857;}
+.px-term-dots i:nth-child(3){background:#4ED6A8;}
+.px-term-body{
+  max-height:320px;overflow-y:auto;padding:10px 12px;
+  font-family:var(--px-mono);font-size:11.5px;line-height:1.8;
+}
+.px-term-line{white-space:pre-wrap;word-break:break-all;color:#9FB6C9;}
+.px-term-line .ts{color:#4E6A80;}
+.px-term-line .lv{display:inline-block;min-width:76px;font-weight:700;}
+.px-term-line.lv-discover .lv{color:#7FE9FB;}
+.px-term-line.lv-call .lv{color:#FFC857;}
+.px-term-line.lv-response .lv{color:#4ED6A8;}
+.px-term-line.lv-graph .lv{color:#8FA6BF;}
+.px-term-line.lv-warn .lv{color:#FF2E63;}
+.px-term-empty{color:#4E6A80;font-style:italic;}
 
 /* ---- 响应式 ---- */
 @media (max-width:1100px){
@@ -912,6 +951,119 @@ def _metric_card(label: str, value: str, hint: str, magenta: bool = False) -> st
     ).format(label, cls, value, hint)
 
 
+def _load_dotenv() -> dict:
+    """极简 .env 解析（避免额外引入 python-dotenv）。"""
+    path = Path(__file__).resolve().parent / ".env"
+    data = {}
+    if path.exists():
+        try:
+            for raw in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                line = raw.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, value = line.split("=", 1)
+                data[key.strip()] = value.strip().strip('"').strip("'")
+        except Exception:
+            pass
+    return data
+
+
+def _secret(name: str, default: str = "") -> str:
+    """按 st.secrets → 环境变量 → .env 的顺序读取配置，绝不硬编码。"""
+    try:
+        if name in st.secrets:
+            return str(st.secrets[name])
+    except Exception:
+        pass
+    if os.environ.get(name):
+        return os.environ[name]
+    return _load_dotenv().get(name, default)
+
+
+def _ensure_mcp_discovery() -> dict:
+    """首次渲染时执行一次 tools/list，作为 MCP 面板的发现记录。"""
+    state = st.session_state
+    if "mcp_tools" not in state:
+        started = time.time()
+        tools = mcp_bridge.list_tools()
+        state["mcp_tools"] = tools
+        state["mcp_discovery"] = {
+            "ts": datetime.now().strftime("%H:%M:%S"),
+            "level": "DISCOVER",
+            "title": "tools/list",
+            "detail": "发现 {} 个工具：{}（{} ms）".format(
+                len(tools),
+                " / ".join(t.get("name", "") for t in tools),
+                int((time.time() - started) * 1000),
+            ),
+        }
+    return state.get("mcp_discovery") or {
+        "ts": datetime.now().strftime("%H:%M:%S"),
+        "level": "DISCOVER",
+        "title": "tools/list",
+        "detail": "MCP 工具清单为空",
+    }
+
+
+def _render_mcp_panel(trace, title: str = "MCP 协议实时追踪", subtitle: str = "") -> None:
+    rows = []
+    for item in trace or []:
+        level = str(item.get("level", "GRAPH")).upper()
+        cls = {"DISCOVER": "discover", "CALL": "call", "RESPONSE": "response", "WARN": "warn"}.get(level, "graph")
+        detail = item.get("detail", "")
+        rows.append(
+            '<div class="px-term-line lv-{}"><span class="ts">[{}]</span> '
+            '<span class="lv">{}</span>{}{}</div>'.format(
+                cls,
+                html.escape(str(item.get("ts", ""))),
+                level,
+                html.escape(str(item.get("title", ""))),
+                ("  " + html.escape(str(detail))) if detail else "",
+            )
+        )
+    body = "".join(rows) or (
+        '<div class="px-term-empty">// 尚无 MCP 调用记录：启动一次蜜罐会话或生成取证报告后，'
+        "这里会实时打印协议往返</div>"
+    )
+    st.markdown(
+        '<div class="px-term">'
+        '<div class="px-term-bar"><span class="px-term-dots"><i></i><i></i><i></i></span>{}'
+        '<span style="margin-left:auto;color:#4E6A80;">{}</span></div>'
+        '<div class="px-term-body">{}</div></div>'.format(
+            html.escape(title), html.escape(subtitle), body
+        ),
+        unsafe_allow_html=True,
+    )
+
+
+def render_sidebar() -> dict:
+    """侧边栏运行时配置：密钥只存在于当前会话，不写盘、不入库。"""
+    with st.sidebar:
+        st.markdown('<div class="px-card-title">接口配置 · RUNTIME</div>', unsafe_allow_html=True)
+        st.caption("留空即演示模式：RAG 模板话术 + 模拟告警，公开部署不会报错。")
+        api_key = st.text_input("大模型 API Key", type="password", value=_secret("OPENAI_API_KEY"), key="cfg_key")
+        base_url = st.text_input("Base URL", value=_secret("OPENAI_BASE_URL"), key="cfg_base")
+        model = st.text_input("模型名称", value=_secret("OPENAI_MODEL", "gpt-4o-mini"), key="cfg_model")
+        webhook = st.text_input(
+            "紧急告警 Webhook URL", type="password", value=_secret("ALERT_WEBHOOK_URL"), key="cfg_hook"
+        )
+        st.caption("支持飞书 / 钉钉 / 企业微信群机器人地址；留空则模拟发送。")
+
+        st.divider()
+        st.markdown('<div class="px-card-title">运行状态 · STATUS</div>', unsafe_allow_html=True)
+        try:
+            rag_stats = rag_store.get_store().stats()
+            graph_stats = honeypot_graph.graph_status()
+            st.caption("RAG：{} · {} 条话术".format(rag_stats["backend"], rag_stats["documents"]))
+            st.caption("LangGraph：{}".format("已编排" if graph_stats["langgraph"] else "线性兜底"))
+            st.caption("MCP：{}".format("已连接" if graph_stats["mcp_bridge"] else "直连降级"))
+        except Exception as exc:
+            st.caption("运行时状态不可用：{}".format(exc))
+        st.caption("LLM：{}".format("已配置 Key" if api_key else "演示模式"))
+
+    return {"api_key": api_key, "base_url": base_url, "model": model, "webhook": webhook}
+
+
 ATTACK_CARDS = [
     ("01", "摸鼻子", "请对方用手指轻触鼻尖并停留 2 秒", "鼻翼边缘纹理撕裂 / 关键点漂移"),
     ("02", "侧头 45°", "请对方缓慢向左转头至 45°", "侧脸轮廓与耳部几何失真"),
@@ -965,8 +1117,8 @@ def _run_liveness_analysis(uploaded, status) -> dict:
     try:
         rppg_res = rppg_module.analyze_video(
             data,
-            sample_fps=15,
-            max_seconds=30,
+            sample_fps=30,
+            max_seconds=15,
             progress=lambda v: bar1.progress(min(1.0, max(0.0, float(v)))),
         )
     finally:
@@ -978,8 +1130,8 @@ def _run_liveness_analysis(uploaded, status) -> dict:
     try:
         physical_res = physical_module.analyze_video(
             data,
-            sample_fps=8,
-            max_seconds=20,
+            sample_fps=12,
+            max_seconds=15,
             progress=lambda v: bar2.progress(min(1.0, max(0.0, float(v)))),
         )
     except physical_module.PhysicalCheckError as exc:
@@ -1110,8 +1262,8 @@ def render_tab_liveness() -> None:
                     '<div style="font-size:14px;color:#E6F1FF;margin:4px 0 10px;word-break:break-all;">{name}</div>'
                     '<div style="display:flex;gap:18px;flex-wrap:wrap;font-size:12px;color:#8FA6BF;">'
                     '<span>大小 <b class="px-num" style="color:#00E5FF;">{size:.2f} MB</b></span>'
-                    '<span>分析上限 <b class="px-num" style="color:#00E5FF;">前 30s</b></span>'
-                    '<span>采样 <b class="px-num" style="color:#00E5FF;">15 fps</b></span>'
+                    '<span>分析上限 <b class="px-num" style="color:#00E5FF;">前 15s</b></span>'
+                    '<span>采样 <b class="px-num" style="color:#00E5FF;">原帧率</b></span>'
                     "</div></div>"
                 ).format(name=html.escape(uploaded.name), size=size_mb),
                 unsafe_allow_html=True,
@@ -1139,7 +1291,7 @@ def render_tab_liveness() -> None:
         with b2:
             demo_clicked = st.button("🧪 一键加载演示数据", key="lv_demo")
 
-        st.caption("全部分析在本机完成：rPPG 约 5–15 秒，物理破防约 10–40 秒（取决于视频长度）。")
+        st.caption("全部分析在本机完成：长视频自动截取前 15 秒，单次分析约 10–30 秒。")
 
         if run_clicked and uploaded is not None:
             status = st.status("正在进行活体鉴伪分析…", expanded=True)
@@ -1203,6 +1355,12 @@ def render_tab_liveness() -> None:
                 unsafe_allow_html=True,
             )
 
+            if rppg_res.truncated:
+                st.info(
+                    "视频较长（{:.0f} 秒），已自动截取前 15 秒进行快速鉴伪；"
+                    "如需完整分析请先剪辑再上传。".format(rppg_res.source_duration or 0.0)
+                )
+
             for warning in rppg_res.warnings:
                 st.caption("⚠ " + warning)
 
@@ -1260,12 +1418,61 @@ def _bubble_html(role: str, name: str, text: str, ts: str) -> str:
     ).format(side=side, acls=avatar_cls, emoji=emoji, name=name, text=text, ts=ts)
 
 
-def _pick_reply(user_text: str) -> str:
-    lowered = (user_text or "").strip()
-    for keywords, reply in CHAT_REPLIES:
-        if any(k in lowered for k in keywords):
-            return reply
-    return CHAT_DEFAULT
+def _hp_time(index: int) -> str:
+    base = datetime(2026, 12, 3, 14, 2, 11) + timedelta(seconds=23 * index)
+    return base.strftime("%H:%M:%S")
+
+
+def _hp_messages(result) -> list:
+    """把 LangGraph 的 turns 展开成逐条消息（骗子一句 + AI 一句）。"""
+    messages = []
+    for turn in (result or {}).get("turns", []):
+        messages.append({"role": "scam", "text": turn.get("utterance", "")})
+        messages.append({"role": "ai", "text": turn.get("reply", "")})
+    return messages
+
+
+def _run_honeypot_session(cfg: dict) -> dict:
+    """对内置 4 句骗子话术跑一遍 LangGraph 工作流。"""
+    utterances = [item["text"] for item in HONEYPOT_SCRIPT if item.get("role") == "scam"]
+    return honeypot_graph.run_dialogue(utterances, config=cfg)
+
+
+def _render_transcript(state) -> None:
+    result = state.get("hp_result")
+    messages = _hp_messages(result)
+    shown = messages[: int(state.get("hp_step", 0))]
+
+    if not shown and not state.get("hp_extra"):
+        body = (
+            '<div class="px-msg left"><div class="px-avatar scam">🎭</div>'
+            '<div class="px-bubble-wrap"><div class="px-name">诈骗分子 · 未知号码</div>'
+            '<div class="px-bubble" style="color:#7E94A8;">［待接管］来电已进入破相蜜罐队列，'
+            "AI 替身尚未接管。点击「一键开启 AI 替身」开始周旋。</div>"
+            '<div class="px-time">--:--:--</div></div></div>'
+        )
+    else:
+        chunks = []
+        for idx, msg in enumerate(shown):
+            if msg["role"] == "scam":
+                chunks.append(_bubble_html("scam", "诈骗分子 · 未知号码", msg["text"], _hp_time(idx)))
+            else:
+                chunks.append(_bubble_html("ai", "AI 替身 · 小破", msg["text"], _hp_time(idx)))
+        for extra in state.get("hp_extra", []):
+            chunks.append(_bubble_html("ai", "AI 替身 · 小破", extra["text"], extra["ts"]))
+        body = "".join(chunks)
+
+    st.markdown('<div class="px-chat">' + body + "</div>", unsafe_allow_html=True)
+
+    result = state.get("hp_result") or {}
+    engine = result.get("engine", "")
+    if state.get("hp_active"):
+        badge = "● 通话已接管 {} · {}".format(HONEYPOT_DURATION, engine or "等待工作流")
+        st.markdown(
+            '<div style="font-family:var(--px-mono);font-size:11.5px;color:#7BFFD0;'
+            'letter-spacing:.08em;margin-top:8px;">{}</div>'.format(badge),
+            unsafe_allow_html=True,
+        )
 
 
 def render_tab_honeypot() -> None:
@@ -1273,57 +1480,35 @@ def render_tab_honeypot() -> None:
     _honeypot_intro()
 
     state = st.session_state
-    if "hp_step" not in state:
-        state["hp_step"] = 0
-    if "hp_extra" not in state:
-        state["hp_extra"] = []          # 用户以 AI 替身身份接话后的追加记录
-    if "hp_active" not in state:
-        state["hp_active"] = False
+    state.setdefault("hp_step", 0)
+    state.setdefault("hp_extra", [])
+    state.setdefault("hp_active", False)
+    state.setdefault("hp_result", None)
+    state.setdefault("hp_trace", [])
+
+    cfg = state.get("runtime_cfg") or {}
 
     left, right = st.columns([8, 4], gap="medium")
 
     with left:
         st.markdown('<div class="px-card-title">通话接管台 · LIVE TRANSCRIPT</div>', unsafe_allow_html=True)
-
-        if state["hp_step"] == 0 and not state["hp_extra"]:
-            body = (
-                '<div class="px-msg left"><div class="px-avatar scam">🎭</div>'
-                '<div class="px-bubble-wrap"><div class="px-name">诈骗分子 · 未知号码</div>'
-                '<div class="px-bubble" style="color:#7E94A8;">［待接管］来电已进入破相蜜罐队列，'
-                "AI 替身尚未接管。点击「一键开启 AI 替身」开始周旋。</div>"
-                '<div class="px-time">--:--:--</div></div></div>'
-            )
-        else:
-            chunks = []
-            for idx, item in enumerate(HONEYPOT_SCRIPT):
-                if idx >= state["hp_step"]:
-                    break
-                name = "诈骗分子 · 未知号码" if item["role"] == "scam" else "AI 替身 · 小破"
-                chunks.append(_bubble_html(item["role"], name, item["text"], item["time"]))
-            for extra in state["hp_extra"]:
-                chunks.append(_bubble_html("ai", "AI 替身 · 小破", extra["text"], extra["ts"]))
-                chunks.append(
-                    _bubble_html("ai", "AI 替身 · 小破", extra["reply"], extra.get("ts_reply", extra["ts"]))
-                )
-            body = "".join(chunks)
-
-        st.markdown('<div class="px-chat">' + body + "</div>", unsafe_allow_html=True)
-
-        if state["hp_active"]:
-            st.markdown(
-                '<div style="font-family:var(--px-mono);font-size:11.5px;color:#7BFFD0;'
-                'letter-spacing:.08em;margin-top:8px;">● 通话已接管 {}</div>'.format(HONEYPOT_DURATION),
-                unsafe_allow_html=True,
-            )
+        _render_transcript(state)
 
         b1, b2, b3 = st.columns([2, 1.4, 1.2])
         with b1:
             if st.button("▶ 一键开启 AI 替身", key="hp_takeover", type="primary"):
+                if state.get("hp_result") is None:
+                    with st.spinner("LangGraph 正在编排蜜罐会话…"):
+                        state["hp_result"] = _run_honeypot_session(cfg)
+                    state["hp_trace"] = [_ensure_mcp_discovery()] + list(state["hp_result"].get("trace", []))
                 state["hp_active"] = True
                 state["hp_step"] = len(HONEYPOT_SCRIPT)
                 st.rerun()
         with b2:
             if st.button("推进一回合", key="hp_next"):
+                if state.get("hp_result") is None:
+                    state["hp_result"] = _run_honeypot_session(cfg)
+                    state["hp_trace"] = [_ensure_mcp_discovery()] + list(state["hp_result"].get("trace", []))
                 if state["hp_step"] < len(HONEYPOT_SCRIPT):
                     state["hp_step"] += 1
                     state["hp_active"] = True
@@ -1333,52 +1518,116 @@ def render_tab_honeypot() -> None:
                 state["hp_step"] = 0
                 state["hp_active"] = False
                 state["hp_extra"] = []
+                state["hp_result"] = None
+                state["hp_trace"] = [_ensure_mcp_discovery()]
                 st.rerun()
 
         submitted = _chat_input(state)
         if submitted:
             base = datetime(2026, 12, 3, 14, 5, 0) + timedelta(seconds=37 * len(state["hp_extra"]))
-            state["hp_extra"].append(
-                {
-                    "text": submitted,
-                    "reply": _pick_reply(submitted),
-                    "ts": base.strftime("%H:%M:%S"),
-                    "ts_reply": (base + timedelta(seconds=6)).strftime("%H:%M:%S"),
-                }
-            )
+            state["hp_extra"].append({"text": submitted, "ts": base.strftime("%H:%M:%S")})
             state["hp_active"] = True
+
+            entities = honeypot_graph.extract_entities(submitted)
+            targets = list(entities.get("cards", [])) + list(entities.get("links", []))
+            if targets and "hp_trace" in state:
+                state["hp_trace"].append(
+                    {
+                        "ts": datetime.now().strftime("%H:%M:%S"),
+                        "level": "GRAPH",
+                        "title": "manual.extract",
+                        "detail": "手动接话提取到 {} 个涉诈目标".format(len(targets)),
+                    }
+                )
+                for target in targets[:2]:
+                    started = datetime.now()
+                    call = mcp_bridge.call_tool("check_threat_intel", {"target": target})
+                    state["hp_trace"].append(
+                        {
+                            "ts": started.strftime("%H:%M:%S"),
+                            "level": "CALL" if call.get("ok") else "WARN",
+                            "title": "mcp.call::check_threat_intel",
+                            "detail": "{} · {} ms · transport={}".format(
+                                "OK" if call.get("ok") else "FAILED",
+                                call.get("elapsed_ms"),
+                                call.get("transport"),
+                            ),
+                        }
+                    )
             st.rerun()
 
     with right:
-        _render_intel_panel()
+        _render_intel_panel(state.get("hp_result"))
+
+    st.markdown('<div style="height:16px;"></div>', unsafe_allow_html=True)
+    _render_mcp_panel(
+        state.get("hp_trace") or [],
+        title="MCP LIVE TRACE · HONEYPOT",
+        subtitle="tools/list → tools/call → response",
+    )
 
 
 def _chat_input(state):
-    """聊天输入框；若当前 Streamlit 版本不允许在 tab 内使用 chat_input 则降级。"""
-    try:
-        return st.chat_input("以 AI 替身身份接话…")
-    except Exception:
-        c1, c2 = st.columns([5, 1])
-        val = c1.text_input("以 AI 替身身份接话…", key="hp_chat_fallback", label_visibility="collapsed")
-        if c2.button("发送", key="hp_chat_send"):
-            return val
-        return None
+    """内联接话输入框。
+
+    不用 ``st.chat_input``：它会被 Streamlit 固定在视口底部，在标签页/分栏内会压住按钮。
+    这里用 text_input + 发送按钮，视觉与布局都可控。
+    """
+    c1, c2 = st.columns([5, 1])
+    with c1:
+        value = st.text_input(
+            "以 AI 替身身份接话",
+            key="hp_chat_manual",
+            label_visibility="collapsed",
+            placeholder="以 AI 替身身份接话…（回车或点发送）",
+        )
+    with c2:
+        sent = st.button("发送", key="hp_chat_send")
+    return value if (sent and value and value.strip()) else None
 
 
-def _render_intel_panel() -> None:
+def _fmt_card(value: str) -> str:
+    digits = "".join(ch for ch in (value or "") if ch.isdigit())
+    if len(digits) < 12:
+        return value or "未提取"
+    return " ".join(digits[i : i + 4] for i in range(0, len(digits), 4))
+
+
+def _render_intel_panel(result=None) -> None:
+    result = result or {}
+    entities = result.get("entities") or {}
+    turns = result.get("turns") or []
+
+    cards = entities.get("cards") or []
+    links = entities.get("links") or []
+    card = cards[0] if cards else INTEL_CARD_NO
+
+    intent = turns[0].get("intent", "") if turns else ""
+    retrieved = (turns[0].get("retrieved") or []) if turns else []
+    chips = [intent] if intent else []
+    if retrieved:
+        chips += [t for t in (retrieved[0].get("tags") or [])[:2] if t]
+    if not chips:
+        chips = ["冒充公检法", "安全账户", "屏幕共享"]
+    chips_html = "".join('<span class="px-chip">{}</span>'.format(html.escape(c)) for c in chips[:3])
+
+    risk = 0
+    for call in result.get("mcp_calls") or []:
+        payload = call.get("result") or {}
+        if call.get("tool") == "check_threat_intel" and payload.get("score"):
+            risk = max(risk, float(payload["score"]))
+    score = int(risk) if risk else (RISK_SCORE if not result else 62)
+
     st.markdown('<div class="px-card-title">情报提取 · INTEL</div>', unsafe_allow_html=True)
     st.markdown(
         (
             '<div class="px-intel">'
             '<div class="px-intel-label">收款账号 · ACCOUNT</div>'
             '<div class="px-intel-card">{card}</div>'
-            '<div class="px-intel-label">户名 · HOLDER</div>'
-            '<div class="px-intel-value">{holder}</div>'
-            '<div class="px-intel-label">开户行 · BANK</div>'
-            '<div class="px-intel-value">{bank}</div>'
+            '<div class="px-intel-label">涉诈链接 · LINK</div>'
+            '<div class="px-intel-value" style="word-break:break-all;">{link}</div>'
             '<div class="px-intel-label">涉案话术 · PATTERN</div>'
-            '<div class="px-chips"><span class="px-chip">冒充公检法</span>'
-            '<span class="px-chip">安全账户</span><span class="px-chip">屏幕共享</span></div>'
+            '<div class="px-chips">{chips}</div>'
             '<div class="px-intel-label">风险评分 · RISK SCORE</div>'
             '<div style="font-family:var(--px-mono);font-size:20px;color:#FF2E63;'
             'text-shadow:0 0 16px rgba(255,46,99,.5);">{score}<span style="font-size:12px;color:#7E94A8;"> /100</span></div>'
@@ -1386,7 +1635,13 @@ def _render_intel_panel() -> None:
             '<div class="px-badge">● 已锁定 · 待移交反诈中心</div>'
             '<div class="px-hash">证据已固化 SHA-256: {sha}…</div>'
             "</div>"
-        ).format(card=INTEL_CARD_NO, holder=INTEL_CARD_HOLDER, bank=INTEL_BANK, score=RISK_SCORE, sha=EVIDENCE_SHA[:8]),
+        ).format(
+            card=html.escape(_fmt_card(card)),
+            link=html.escape(links[0] if links else "未提取（本轮话术未含链接）"),
+            chips=chips_html,
+            score=score,
+            sha=EVIDENCE_SHA[:8],
+        ),
         unsafe_allow_html=True,
     )
 
@@ -1394,8 +1649,8 @@ def _render_intel_panel() -> None:
     m1, m2, m3 = st.columns(3)
     minis = [
         (m1, HONEYPOT_DURATION, "通话时长"),
-        (m2, "1 个", "套取账号"),
-        (m3, "6 条", "话术样本"),
+        (m2, "{} 个".format(len(cards) or 1), "套取账号"),
+        (m3, "{} 条".format(len(retrieved) * 2 or 6), "话术样本"),
     ]
     for col, value, label in minis:
         with col:
@@ -1427,15 +1682,87 @@ def render_tab_evidence() -> None:
         state["pdf_bytes"] = None
     if "report_meta" not in state:
         state["report_meta"] = None
+    if "mcp_archive" not in state:
+        state["mcp_archive"] = None
+    if "mcp_trace" not in state:
+        state["mcp_trace"] = []
 
     if st.button("⚖ 生成司法级举证报告", key="ev_generate", type="primary"):
         try:
             meta = build_evidence_payload(liveness=state.get("liveness"))
-            state["pdf_bytes"] = build_pdf(meta)
+            liveness = state.get("liveness") or {}
+            physical = liveness.get("physical")
+            hp_entities = (state.get("hp_result") or {}).get("entities") or {}
+
+            report_payload = {
+                "report_id": meta["report_id"],
+                "generated_at": meta["generated_at"],
+                "bpm": meta["bpm"],
+                "snr_db": meta["snr_db"],
+                "risk_score": meta["risk_score"],
+                "verdict": meta["verdict"],
+                "account": (hp_entities.get("cards") or [INTEL_CARD_NO])[0],
+                "holder": INTEL_CARD_HOLDER,
+                "bank": INTEL_BANK,
+                "data_source": meta["data_source"],
+                "physical_events": [
+                    {"t": event.t, "kind": event.kind, "detail": event.detail}
+                    for event in (physical.events if physical is not None else [])
+                ],
+            }
+
+            state["mcp_trace"] = [_ensure_mcp_discovery()]
+            started = datetime.now()
+            call = mcp_bridge.call_tool("generate_and_archive_pdf", {"report": report_payload})
+            state["mcp_trace"].append(
+                {
+                    "ts": started.strftime("%H:%M:%S"),
+                    "level": "CALL" if call.get("ok") else "WARN",
+                    "title": "mcp.call::generate_and_archive_pdf",
+                    "detail": "{} · {} ms · transport={} · 参数 {} 字段".format(
+                        "OK" if call.get("ok") else "FAILED",
+                        call.get("elapsed_ms"),
+                        call.get("transport"),
+                        len(report_payload),
+                    ),
+                }
+            )
+            payload = call.get("result") or {}
+            if call.get("ok") and payload.get("pdf_base64"):
+                state["mcp_trace"].append(
+                    {
+                        "ts": datetime.now().strftime("%H:%M:%S"),
+                        "level": "RESPONSE",
+                        "title": "mcp.response::generate_and_archive_pdf",
+                        "detail": "status=200 · /{} · {} 页 · SHA-256 {}…".format(
+                            payload.get("file", ""), payload.get("pages", "?"), payload.get("sha256", "")[:16]
+                        ),
+                    }
+                )
+                state["pdf_bytes"] = base64.b64decode(payload["pdf_base64"])
+                state["mcp_archive"] = {
+                    "file": payload.get("file", ""),
+                    "sha256": payload.get("sha256", ""),
+                    "pages": payload.get("pages", 0),
+                    "bytes": payload.get("bytes", 0),
+                }
+            else:
+                state["mcp_trace"].append(
+                    {
+                        "ts": datetime.now().strftime("%H:%M:%S"),
+                        "level": "WARN",
+                        "title": "mcp.fallback",
+                        "detail": "MCP 生成失败，回退本地 reportlab：{}".format(call.get("error", ""))[:120],
+                    }
+                )
+                state["pdf_bytes"] = build_pdf(meta)
+                state["mcp_archive"] = None
+
             state["report_meta"] = meta
         except Exception as exc:  # 生成失败不能白屏
             state["pdf_bytes"] = None
             state["report_meta"] = None
+            state["mcp_archive"] = None
             st.error("举证报告生成失败：{}".format(exc))
 
     meta = state.get("report_meta")
@@ -1479,6 +1806,13 @@ def render_tab_evidence() -> None:
             mime="application/pdf",
             key="ev_download",
         )
+        archive = state.get("mcp_archive")
+        if archive:
+            st.caption(
+                "✔ 由 MCP 工具 generate_and_archive_pdf 生成并归档 · {} · {} 页 · SHA-256 {}…".format(
+                    archive.get("file", ""), archive.get("pages", "?"), archive.get("sha256", "")[:16]
+                )
+            )
 
         st.markdown('<div style="height:14px;"></div>', unsafe_allow_html=True)
         st.markdown('<div class="px-card-title">证据链预览 · CHAIN OF CUSTODY</div>', unsafe_allow_html=True)
@@ -1506,6 +1840,13 @@ def render_tab_evidence() -> None:
             unsafe_allow_html=True,
         )
 
+    st.markdown('<div style="height:16px;"></div>', unsafe_allow_html=True)
+    _render_mcp_panel(
+        state.get("mcp_trace") or [_ensure_mcp_discovery()],
+        title="MCP LIVE TRACE · EVIDENCE",
+        subtitle="generate_and_archive_pdf",
+    )
+
 
 # ---------------------------------------------------------------------------
 # 主入口
@@ -1521,7 +1862,7 @@ def _render_hero() -> None:
     <div class="px-sub">AIGC 换脸 · 声纹克隆　实时鉴伪与反制系统</div>
     <div class="px-pills">
       <span class="px-pill"><i class="px-dot"></i>系统在线</span>
-      <span class="px-pill">引擎 v2.0 · rPPG + FaceMesh</span>
+      <span class="px-pill">引擎 v3.0 · RAG + MCP</span>
       <span class="px-pill">本地推理</span>
       <span class="px-pill magenta">证据链已就绪</span>
     </div>
@@ -1544,6 +1885,7 @@ def main() -> None:
         initial_sidebar_state="collapsed",
     )
     inject_css()
+    st.session_state["runtime_cfg"] = render_sidebar()
     _render_hero()
 
     tab_liveness, tab_honeypot, tab_evidence = st.tabs(

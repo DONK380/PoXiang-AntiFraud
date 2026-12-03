@@ -62,6 +62,8 @@ YAW_THRESHOLD_DEG = 35.0
 JITTER_THRESHOLD = 0.065
 JITTER_YAW_TOLERANCE = 5.0
 MIN_DURATION_S = 2.0
+MAX_ANALYZE_SECONDS = 15.0
+SAMPLE_FPS = 12.0  # 物理破防按 10–15 FPS 抽帧，兼顾云端 CPU 与动作捕捉
 
 
 class PhysicalCheckError(RuntimeError):
@@ -99,6 +101,8 @@ class PhysicalCheckResult:
     face_ratio: float = 0.0
     duration: float = 0.0
     source: str = "video"
+    truncated: bool = False
+    source_duration: float = 0.0
     warnings: list = field(default_factory=list)
 
     def to_summary(self) -> dict:
@@ -180,7 +184,7 @@ def _build_hand_landmarker(model_path: Path):
     options = vision.HandLandmarkerOptions(
         base_options=BaseOptions(model_asset_path=str(model_path)),
         running_mode=vision.RunningMode.VIDEO,
-        num_hands=2,
+        num_hands=1,
         min_hand_detection_confidence=0.4,
         min_hand_presence_confidence=0.4,
         min_tracking_confidence=0.4,
@@ -241,12 +245,12 @@ def _event_is_new(events: list, kind: str, t: float, min_gap: float = 0.8) -> bo
 
 def analyze_video(
     source: Union[str, Path, bytes, bytearray],
-    sample_fps: float = 10.0,
-    max_seconds: float = 30.0,
+    sample_fps: float = SAMPLE_FPS,
+    max_seconds: float = MAX_ANALYZE_SECONDS,
     use_hands: bool = True,
     progress: Optional[Callable[[float], None]] = None,
 ) -> PhysicalCheckResult:
-    """对视频做物理破防检测。
+    """对视频做物理破防检测（默认前 15 秒、12 FPS 抽帧）。
 
     Raises:
         PhysicalCheckError: 依赖/模型缺失、解码失败、视频过短或全程未检测到人脸。
@@ -321,9 +325,9 @@ def analyze_video(
 
             analyzed += 1
             t = frame_idx / src_fps
-            if frame.shape[1] > 640:
-                scale = 640.0 / frame.shape[1]
-                frame = cv2.resize(frame, (640, max(1, int(frame.shape[0] * scale))))
+            if frame.shape[1] > 512:
+                scale = 512.0 / frame.shape[1]
+                frame = cv2.resize(frame, (512, max(1, int(frame.shape[0] * scale))))
 
             rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
             mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
@@ -373,12 +377,12 @@ def analyze_video(
                 prev_nose = (nose.x, nose.y)
                 prev_yaw = yaw
 
-                if hand_landmarker is not None:
+                if hand_landmarker is not None and analyzed % 2 == 1:
                     hand_result = hand_landmarker.detect_for_video(mp_image, ts_ms)
                     for hand in hand_result.hand_landmarks or []:
                         px, py = _palm_center(hand)
                         if bx - 0.08 * bw <= px <= bx + 1.08 * bw and by - 0.08 * bh <= py <= by + 1.08 * bh:
-                            occlusion_frames += 1
+                            occlusion_frames += 2  # 隔帧检测，按 2 帧计入遮挡时长
                             if _event_is_new(events, "手部遮挡面部", t):
                                 events.append(
                                     AnomalyEvent(
@@ -457,8 +461,10 @@ def analyze_video(
             metrics=metrics,
             frames_analyzed=analyzed,
             face_ratio=face_ratio,
-            duration=float(analyzed / eff_fps) if eff_fps else 0.0,
+            duration=float(min(duration or 0.0, max_seconds)) if duration else float(analyzed / eff_fps),
             source="video",
+            truncated=bool(duration and duration > max_seconds + 0.1),
+            source_duration=float(duration or 0.0),
             warnings=warnings,
         )
     finally:
