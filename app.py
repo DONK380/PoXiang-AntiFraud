@@ -1882,7 +1882,7 @@ def main() -> None:
         page_title="破相 PoXiang · AIGC 反诈防御系统",
         page_icon="🛡️",
         layout="wide",
-        initial_sidebar_state="collapsed",
+        initial_sidebar_state="expanded",
     )
     inject_css()
     st.session_state["runtime_cfg"] = render_sidebar()
