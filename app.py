@@ -418,8 +418,13 @@ header[data-testid="stHeader"]{background:transparent;}
 
 /* ---- MCP 终端追踪 ---- */
 .px-term{
+  position:relative;
   border:1px solid rgba(0,229,255,.22);border-radius:12px;background:#04070C;overflow:hidden;
   box-shadow:0 18px 40px rgba(0,0,0,.45),0 0 30px rgba(0,229,255,.05) inset;
+}
+.px-term::after{
+  content:"";position:absolute;left:0;right:0;bottom:0;height:20px;pointer-events:none;
+  background:linear-gradient(180deg,rgba(4,7,12,0),rgba(4,7,12,.96));
 }
 .px-term-bar{
   display:flex;align-items:center;gap:8px;padding:8px 12px;border-bottom:1px solid rgba(0,229,255,.16);
@@ -443,6 +448,14 @@ header[data-testid="stHeader"]{background:transparent;}
 .px-term-line.lv-graph .lv{color:#8FA6BF;}
 .px-term-line.lv-warn .lv{color:#FF2E63;}
 .px-term-empty{color:#4E6A80;font-style:italic;}
+
+/* ---- 侧边栏仓库链接 ---- */
+.px-repo{
+  display:inline-block;font-family:var(--px-mono);font-size:11.5px;color:#8FE7F5;text-decoration:none;
+  border:1px solid rgba(0,229,255,.28);border-radius:8px;padding:6px 10px;background:rgba(0,229,255,.06);
+  transition:border-color .2s ease,box-shadow .2s ease,color .2s ease;
+}
+.px-repo:hover{border-color:var(--px-cyan);box-shadow:0 0 16px rgba(0,229,255,.25);color:#EAFBFF;}
 
 /* ---- 响应式 ---- */
 @media (max-width:1100px){
@@ -985,18 +998,30 @@ def _ensure_mcp_discovery() -> dict:
     state = st.session_state
     if "mcp_tools" not in state:
         started = time.time()
-        tools = mcp_bridge.list_tools()
-        state["mcp_tools"] = tools
-        state["mcp_discovery"] = {
-            "ts": datetime.now().strftime("%H:%M:%S"),
-            "level": "DISCOVER",
-            "title": "tools/list",
-            "detail": "发现 {} 个工具：{}（{} ms）".format(
-                len(tools),
-                " / ".join(t.get("name", "") for t in tools),
-                int((time.time() - started) * 1000),
-            ),
-        }
+        try:
+            tools = mcp_bridge.list_tools()
+        except Exception as exc:
+            tools = []
+            state["mcp_discovery"] = {
+                "ts": datetime.now().strftime("%H:%M:%S"),
+                "level": "WARN",
+                "title": "tools/list",
+                "detail": "工具发现失败，已降级：{}".format(exc),
+            }
+        else:
+            state["mcp_tools"] = tools
+            state["mcp_discovery"] = {
+                "ts": datetime.now().strftime("%H:%M:%S"),
+                "level": "DISCOVER",
+                "title": "tools/list",
+                "detail": "发现 {} 个工具：{}（{} ms）".format(
+                    len(tools),
+                    " / ".join(t.get("name", "") for t in tools),
+                    int((time.time() - started) * 1000),
+                ),
+            }
+        if "mcp_tools" not in state:
+            state["mcp_tools"] = tools
     return state.get("mcp_discovery") or {
         "ts": datetime.now().strftime("%H:%M:%S"),
         "level": "DISCOVER",
@@ -1054,12 +1079,22 @@ def render_sidebar() -> dict:
         try:
             rag_stats = rag_store.get_store().stats()
             graph_stats = honeypot_graph.graph_status()
-            st.caption("RAG：{} · {} 条话术".format(rag_stats["backend"], rag_stats["documents"]))
+            st.caption("RAG：{} · {} 条话术 / {} 类".format(
+                rag_stats["backend"], rag_stats["documents"], rag_stats.get("categories", 0)
+            ))
             st.caption("LangGraph：{}".format("已编排" if graph_stats["langgraph"] else "线性兜底"))
             st.caption("MCP：{}".format("已连接" if graph_stats["mcp_bridge"] else "直连降级"))
         except Exception as exc:
             st.caption("运行时状态不可用：{}".format(exc))
         st.caption("LLM：{}".format("已配置 Key" if api_key else "演示模式"))
+
+        st.divider()
+        st.markdown(
+            '<a class="px-repo" href="https://github.com/DONK380/PoXiang-AntiFraud" target="_blank" rel="noopener">'
+            "⌥ GitHub 仓库 · DONK380/PoXiang-AntiFraud</a>",
+            unsafe_allow_html=True,
+        )
+        st.caption("MIT License · v4.0 · 在线体验：poxiang-antifraud.streamlit.app")
 
     return {"api_key": api_key, "base_url": base_url, "model": model, "webhook": webhook}
 
@@ -1110,7 +1145,12 @@ def _liveness_placeholder() -> None:
 
 def _run_liveness_analysis(uploaded, status) -> dict:
     """执行 rPPG + 物理破防两段分析；物理破防失败不阻断整体结果。"""
-    data = uploaded.getvalue()
+    try:
+        data = uploaded.getvalue()
+    except Exception as exc:
+        raise rppg_module.RppgError("读取视频失败：{}".format(exc))
+    if not data:
+        raise rppg_module.RppgError("视频内容为空，请重新上传")
 
     status.write("① rPPG：定位额头 / 双脸颊 ROI，提取 G 通道均值并做 0.7–3.0 Hz 带通滤波…")
     bar1 = st.progress(0.0)
@@ -1249,9 +1289,14 @@ def render_tab_liveness() -> None:
         uploaded = st.file_uploader("上传待鉴伪视频", type=["mp4", "mov", "avi", "mkv", "webm"])
 
         if uploaded is not None:
-            payload = uploaded.getvalue()
             try:
-                st.video(payload)
+                payload = uploaded.getvalue()
+            except Exception as exc:
+                payload = b""
+                st.error("读取上传文件失败：{}。请重新上传或压缩视频体积。".format(exc))
+            try:
+                if payload:
+                    st.video(payload)
             except Exception as exc:  # 编码不被浏览器支持时也不能白屏
                 st.warning("当前浏览器无法预览该视频，仍可继续分析。({})".format(exc))
             size_mb = len(payload) / (1024 * 1024)
@@ -1475,6 +1520,80 @@ def _render_transcript(state) -> None:
         )
 
 
+KB_RISK_OPTIONS = {"高危": "high", "中危": "medium", "低危": "low"}
+
+
+def _render_kb_sink(state) -> None:
+    """RAG 自进化：把本次会话的新套路沉淀进内存知识库，并支持导出 JSON 片段。"""
+    store = rag_store.get_store()
+    stats = store.stats()
+    result = state.get("hp_result") or {}
+    turns = result.get("turns") or []
+
+    st.markdown('<div style="height:16px;"></div>', unsafe_allow_html=True)
+    st.markdown('<div class="px-card-title">沉淀新套路 · KNOWLEDGE FLYWHEEL</div>', unsafe_allow_html=True)
+    st.caption(
+        "把本次会话中新出现的套路提炼为标准条目，实时写入内存知识库；当前 {} 条 / {} 类，"
+        "写入后立即可被检索，并可导出 JSON 合并回主库。".format(
+            stats["documents"], stats.get("categories", 0)
+        )
+    )
+
+    if st.button("↺ 用本次会话填充", key="kb_prefill", disabled=not turns):
+        first = turns[0] if turns else {}
+        state["kb_scene"] = "{}（会话新变种）".format(first.get("intent", "新套路"))
+        state["kb_script"] = first.get("utterance", "")
+        state["kb_counter"] = first.get("reply", "")
+        state["kb_kw"] = ""
+        st.rerun()
+
+    for key in ("kb_scene", "kb_script", "kb_counter", "kb_kw"):
+        state.setdefault(key, "")
+
+    with st.container(border=True):
+        c1, c2 = st.columns([2, 1])
+        categories = store.categories() or ["未分类"]
+        with c1:
+            category = st.selectbox("分类", categories, key="kb_cat")
+        with c2:
+            risk_label = st.selectbox("风险等级", list(KB_RISK_OPTIONS), key="kb_risk")
+
+        scene = st.text_input("场景名称", key="kb_scene")
+        script = st.text_area("诈骗话术", key="kb_script", height=90)
+        counter = st.text_area("反制策略", key="kb_counter", height=90)
+        keyword_text = st.text_input("关键词（逗号分隔）", key="kb_kw")
+
+        if st.button("⬆ 沉淀至知识库", key="kb_add", type="primary"):
+            try:
+                entry = store.add_entry(
+                    scene=scene,
+                    scam_script=script,
+                    counter_strategy=counter,
+                    category=category,
+                    risk_level=KB_RISK_OPTIONS[risk_label],
+                    keywords=[k.strip() for k in keyword_text.replace("，", ",").split(",") if k.strip()],
+                )
+                state["kb_added"] = (state.get("kb_added") or []) + [entry]
+                st.success(
+                    "已写入 {} · 当前知识库 {} 条（热更新，下一次检索即生效）".format(
+                        entry["id"], store.stats()["documents"]
+                    )
+                )
+            except Exception as exc:
+                st.warning("写入失败：{}".format(exc))
+
+        added = state.get("kb_added") or []
+        if added:
+            st.download_button(
+                "⬇ 导出 JSON 片段（{} 条）".format(len(added)),
+                data=store.export_entries(added),
+                file_name="antifraud_kb_delta.json",
+                mime="application/json",
+                key="kb_export",
+            )
+            st.caption("把导出的 entries 合并进 data/antifraud_kb.json 后，CI 会自动校验格式与去重。")
+
+
 def render_tab_honeypot() -> None:
     _module_tag("MODULE 02", "HONEYPOT")
     _honeypot_intro()
@@ -1565,6 +1684,11 @@ def render_tab_honeypot() -> None:
         title="MCP LIVE TRACE · HONEYPOT",
         subtitle="tools/list → tools/call → response",
     )
+
+    try:
+        _render_kb_sink(state)
+    except Exception as exc:  # 知识库写入异常不能拖垮整页
+        st.warning("知识库沉淀面板暂不可用：{}".format(exc))
 
 
 def _chat_input(state):
@@ -1862,7 +1986,7 @@ def _render_hero() -> None:
     <div class="px-sub">AIGC 换脸 · 声纹克隆　实时鉴伪与反制系统</div>
     <div class="px-pills">
       <span class="px-pill"><i class="px-dot"></i>系统在线</span>
-      <span class="px-pill">引擎 v3.0 · RAG + MCP</span>
+      <span class="px-pill">引擎 v4.0 · RAG自进化 + MCP</span>
       <span class="px-pill">本地推理</span>
       <span class="px-pill magenta">证据链已就绪</span>
     </div>

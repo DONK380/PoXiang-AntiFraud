@@ -196,6 +196,38 @@ def _roi_boxes(x: int, y: int, w: int, h: int) -> dict:
     }
 
 
+def _sample_frame(frame, cascade, roi_names: tuple) -> dict:
+    """采样单帧：检测人脸并返回各 ROI 的 G 通道均值；无人脸返回空字典。"""
+    if frame is None or frame.ndim != 3 or frame.shape[2] < 3:
+        return {}
+    if frame.shape[1] > 480:
+        scale = 480.0 / frame.shape[1]
+        small = cv2.resize(frame, (480, max(1, int(frame.shape[0] * scale))))
+    else:
+        small = frame
+
+    gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+    faces = cascade.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=5, minSize=(60, 60))
+    if len(faces) == 0:
+        return {}
+
+    x, y, w, h = max(faces, key=lambda box: int(box[2]) * int(box[3]))
+    boxes = _roi_boxes(int(x), int(y), int(w), int(h))
+
+    values = {}
+    for name in roi_names:
+        box = boxes.get(name)
+        if not box:
+            continue
+        rx, ry, rw, rh = box
+        if rw <= 4 or rh <= 4:
+            continue
+        roi = small[ry : ry + rh, rx : rx + rw]
+        if roi.size:
+            values[name] = float(np.mean(roi[:, :, 1]))
+    return values
+
+
 def analyze_video(
     source: Union[str, Path, bytes, bytearray],
     sample_fps: float = 30.0,
@@ -219,8 +251,11 @@ def analyze_video(
     path, is_tmp = _materialize(source)
     cap = None
     try:
-        cap = cv2.VideoCapture(path)
-        if not cap.isOpened():
+        try:
+            cap = cv2.VideoCapture(path)
+        except Exception as exc:  # 解码器初始化异常（缺编解码器 / 文件头损坏）
+            raise RppgError("视频解码器初始化失败：{}".format(exc))
+        if cap is None or not cap.isOpened():
             raise RppgError("无法解码该视频，请确认格式为 MP4 / MOV / AVI")
 
         src_fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
@@ -249,7 +284,10 @@ def analyze_video(
         analyzed = 0
 
         while frame_idx < max_frames:
-            ok, frame = cap.read()
+            try:
+                ok, frame = cap.read()
+            except Exception:  # 解码器异常（损坏帧 / 截断文件）直接收尾，用已采到的数据
+                break
             if not ok:
                 break
             if frame_idx % step:
@@ -257,32 +295,13 @@ def analyze_video(
                 continue
 
             analyzed += 1
-            if frame.shape[1] > 480:
-                scale = 480.0 / frame.shape[1]
-                small = cv2.resize(frame, (480, max(1, int(frame.shape[0] * scale))))
-            else:
-                small = frame
-
-            gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
-            faces = face_cascade.detectMultiScale(
-                gray, scaleFactor=1.1, minNeighbors=5, minSize=(60, 60)
-            )
-
             stamps.append(frame_idx / src_fps)
-            boxes = None
-            if len(faces) > 0:
-                x, y, w, h = max(faces, key=lambda b: int(b[2]) * int(b[3]))
-                boxes = _roi_boxes(int(x), int(y), int(w), int(h))
-
+            try:
+                values = _sample_frame(frame, face_cascade, roi_names)
+            except Exception:  # 单帧处理失败（尺寸异常 / 色彩空间异常）按缺失处理
+                values = {}
             for name in roi_names:
-                value = np.nan
-                if boxes is not None and name in boxes:
-                    rx, ry, rw, rh = boxes[name]
-                    if rw > 4 and rh > 4:
-                        roi = small[ry : ry + rh, rx : rx + rw]
-                        if roi.size:
-                            value = float(np.mean(roi[:, :, 1]))
-                roi_frames[name].append(value)
+                roi_frames[name].append(values.get(name, np.nan))
 
             frame_idx += 1
             if progress and analyzed % 15 == 0 and total_frames:

@@ -15,7 +15,7 @@
 
 </div>
 
-> **当前进度：v4.0** — v1.0 ~ v3.0 能力已全部落地（rPPG、MediaPipe、ChromaDB-RAG、LangGraph 蜜罐、FastMCP 工具链），v4.0 完成开源门面、效果截图与性能评测基线。
+> **当前进度：v4.0 终极版** — 320 条结构化反诈知识库 + RAG 自进化飞轮 + GitHub Actions 自动校验；rPPG / MediaPipe / LangGraph / FastMCP 全链路真实可用，无 Key 自动降级。
 
 ---
 
@@ -60,7 +60,24 @@
 
 ![司法级举证报告](docs/images/03-evidence-report.png)
 
+**④ RAG 自进化飞轮** — 会话中新套路一键沉淀入库（320 → 321 条热更新）并导出 JSON
+
+![知识飞轮](docs/images/04-knowledge-flywheel.png)
+
 <sub>图片位于 <code>docs/images/</code>，替换为真实运行截图时保持同名即可。</sub>
+
+---
+
+## 🔄 RAG 自进化闭环
+
+| 环节 | 实现 |
+| :--- | :--- |
+| **离线语料** | `data/antifraud_kb.json`：**320 条 / 10 类**，统一字段 `id` / `category` / `scam_script` / `risk_level` / `counter_strategy` / `keywords`，由 `scripts/build_antifraud_kb.py` 可复现生成 |
+| **在线检索** | ChromaDB 内存实例 + 字符 n-gram 哈希向量（不下载 embedding 模型、不产生 `chroma_db/`），检索结果按场景去重 |
+| **新套路沉淀** | 标签页 2「沉淀新套路」：一键从会话提炼 → 写入内存集合（热更新，下一次检索即命中）→ 导出 JSON 片段 |
+| **持续演进** | `.github/workflows/ci_and_evolve.yml`：push 与每周一定时触发，自动校验 JSON 结构与去重并执行 `pytest` |
+
+> 数据飞轮：`线上会话 → 人工确认 → 沉淀入库 → 导出合并 → CI 校验 → 下次部署生效`。
 
 ---
 
@@ -99,7 +116,7 @@ flowchart LR
     B2 --> C
     C -->|中高风险| D[LangGraph 蜜罐状态机]
     C -->|低风险| Z[放行并写入审计]
-    D <--> E[(ChromaDB<br/>反诈话术库)]
+    D <--> E[(ChromaDB<br/>320 条自进化库)]
     D --> F[FastMCP 工具链]
     F --> G[Webhook 紧急告警<br/>飞书 / 钉钉 / 企微]
     F --> H[司法级 PDF 归档<br/>SHA-256 防篡改]
@@ -134,8 +151,16 @@ PoXiang-AntiFraud/
 ├── README.md                   # 项目文档
 ├── docs/
 │   └── images/                 # 效果截图（README 直接引用）
+├── data/
+│   └── antifraud_kb.json       # 320 条反诈语料（10 大类，统一结构）
+├── scripts/
+│   ├── build_antifraud_kb.py   # 语料批量生成（80 场景 × 4 渠道）
+│   └── validate_kb.py          # CI 校验：字段 / 规模 / 去重
+├── .github/
+│   └── workflows/
+│       └── ci_and_evolve.yml   # push + 每周定时校验与回归
 ├── tests/
-│   └── test_app.py             # 32 个 pytest 用例（AppTest 交互 + 纯函数）
+│   └── test_app.py             # 35 个 pytest 用例（AppTest 交互 + 纯函数）
 └── modules/                    # 核心业务分层模块
     ├── vision/
     │   ├── rppg.py             # rPPG 绿色通道提取与 FFT 频谱分析
@@ -204,7 +229,8 @@ streamlit run app.py
 | 物理破防检测 | 12 s / 144 帧 @ 12 FPS | **9.7 s** | FaceMesh + 隔帧 HandLandmarker |
 | 威胁情报校验 | 单次 MCP `tools/call` | **23 ms** | 真 MCP 内存传输 |
 | 司法级 PDF 生成 | 六章节 / 2 页 | **31–46 ms** | reportlab + SHA-256，约 6.6 KB |
-| 全量测试 | 32 个用例 | **12.6 s** | `pytest tests -q` |
+| 知识库冷启动 | 320 条灌入 Chroma 内存 | **1.7 s** | JSON 解析 + 哈希向量化 |
+| 全量测试 | 35 个用例 | **16.2 s** | `pytest tests -q` |
 | 冷启动内存 | 应用启动后常驻 | 待测 | 建议用 `memory_profiler` 补测 |
 
 > 长视频策略：超过 15 秒自动截取前 15 秒；rPPG 保持原帧率，MediaPipe 按 12 FPS 抽帧。
@@ -236,7 +262,7 @@ streamlit run app.py
 - [x] **v1.0**：完成 Streamlit 暗黑风 MVP 骨架、基础波形展示与 PDF 报告导出
 - [x] **v2.0**：接入真实 OpenCV + SciPy rPPG 频谱分析与 MediaPipe 物理破防检测
 - [x] **v3.0**：接入 ChromaDB RAG 知识库、LangGraph 蜜罐状态机与 FastMCP 外部工具链
-- [ ] **v4.0**：完善风控数据大屏与公网压测（开源文档、架构图、效果截图与评测基线已随本版交付）
+- [x] **v4.0**：320 条结构化反诈库、RAG 自进化飞轮、CI 自动校验、开源文档与效果截图
 
 ---
 

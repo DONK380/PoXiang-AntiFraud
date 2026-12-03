@@ -345,6 +345,25 @@ def test_rppg_演示数据_可复现且形态正确():
     assert np.allclose(demo.waveform, again.waveform), "固定随机种子下演示波形应可复现"
 
 
+def test_损坏视频_抛出友好中文错误而非堆栈():
+    import os
+    import tempfile
+
+    from modules.vision import rppg as rppg_module
+
+    handle = tempfile.NamedTemporaryFile(delete=False, suffix=".mp4")
+    handle.write(b"this is not a real mp4 file" * 200)
+    handle.close()
+    try:
+        with pytest.raises(rppg_module.RppgError) as excinfo:
+            rppg_module.analyze_video(handle.name)
+        message = str(excinfo.value)
+        assert "视频" in message, "错误提示应说明是视频问题，实际：{}".format(message)
+        assert "Traceback" not in message
+    finally:
+        os.unlink(handle.name)
+
+
 def test_物理破防_演示数据_输出有序异常时间戳():
     demo = poxiang.physical_module.demo_result()
 
@@ -382,11 +401,13 @@ def test_实体提取_识别卡号链接与手机号():
     assert "13800138000" in entities["phones"], "未提取手机号"
 
 
-def test_知识库_覆盖30条以上及要求场景():
+def test_知识库_覆盖300条以上及要求场景():
     store = poxiang.rag_store.get_store()
     stats = store.stats()
 
-    assert stats["documents"] >= 30, "知识库条目应不少于 30 条，实际 {}".format(stats["documents"])
+    assert stats["documents"] >= 300, "知识库条目应不少于 300 条，实际 {}".format(stats["documents"])
+    assert stats["categories"] >= 10, "知识库应覆盖 10 大类，实际 {} 类".format(stats["categories"])
+    assert str(stats["source"]).startswith("json"), "知识库应来自 data/antifraud_kb.json"
     for query, keyword in [
         ("AI 换脸 熟人 视频 借钱", "换脸"),
         ("老板 财务 转账 保证金", "老板"),
@@ -397,8 +418,55 @@ def test_知识库_覆盖30条以上及要求场景():
     ]:
         hits = store.search(query, top_k=3)
         assert hits, "查询「{}」无召回".format(query)
-        blob = " ".join("{}{}".format(hit["scene"], hit["counter"]) for hit in hits)
+        blob = " ".join(
+            "{}{}{}".format(
+                hit.get("category", ""), hit["scene"], "".join(hit.get("tags") or [])
+            )
+            for hit in hits
+        )
         assert keyword in blob, "查询「{}」召回结果未覆盖关键词「{}」".format(query, keyword)
+        scenes = [hit["scene"] for hit in hits]
+        assert len(scenes) == len(set(scenes)), "检索结果未按场景去重：{}".format(scenes)
+
+
+def test_知识库JSON_结构可被CI校验器接受():
+    import json
+    from pathlib import Path
+
+    kb_path = Path(poxiang.__file__).resolve().parent / "data" / "antifraud_kb.json"
+    payload = json.loads(kb_path.read_text(encoding="utf-8"))
+    entries = payload["entries"]
+
+    assert len(entries) >= 300
+    required = {"id", "category", "scene", "scam_script", "risk_level", "counter_strategy", "keywords"}
+    assert all(required <= set(item) for item in entries), "存在字段缺失的条目"
+    assert len({item["id"] for item in entries}) == len(entries), "条目 id 存在重复"
+    assert len({item["scam_script"] for item in entries}) == len(entries), "话术存在重复"
+    assert {item["risk_level"] for item in entries} <= {"high", "medium", "low"}
+
+
+def test_知识库自进化_写入后可检索并导出():
+    import json
+
+    store = poxiang.rag_store.get_store()
+    before = store.stats()["documents"]
+    entry = store.add_entry(
+        scene="测试用例：冒充社区网格员上门登记",
+        scam_script="自称社区网格员，需要登记银行卡和验证码发放补贴。",
+        counter_strategy="要求出示工作证并拨打社区电话核实，不提供任何验证码。",
+        category="验证码与账户盗刷",
+        risk_level="high",
+        keywords=["网格员", "补贴", "验证码"],
+    )
+
+    assert store.stats()["documents"] == before + 1, "写入后条目数未增加"
+    assert entry["id"].startswith("EV-"), "自进化条目应使用 EV- 前缀 id"
+
+    hits = store.search("网格员 登记 银行卡 补贴", top_k=5)
+    assert any(hit["scene"] == entry["scene"] for hit in hits), "新写入条目未被检索到"
+
+    snippet = json.loads(store.export_entries([entry]))
+    assert snippet["count"] == 1 and snippet["entries"][0]["id"] == entry["id"], "导出片段不合法"
 
 
 def test_MCP工具链_威胁情报与PDF归档():

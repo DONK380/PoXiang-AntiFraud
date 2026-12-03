@@ -273,8 +273,11 @@ def analyze_video(
     cap = None
 
     try:
-        cap = cv2.VideoCapture(path)
-        if not cap.isOpened():
+        try:
+            cap = cv2.VideoCapture(path)
+        except Exception as exc:
+            raise PhysicalCheckError("视频解码器初始化失败：{}".format(exc))
+        if cap is None or not cap.isOpened():
             raise PhysicalCheckError("无法解码该视频，请确认格式为 MP4 / MOV / AVI")
 
         src_fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
@@ -315,8 +318,12 @@ def analyze_video(
         ts_ms = 0
 
         frame_idx = 0
+        inference_errors = 0
         while frame_idx < max_frames:
-            ok, frame = cap.read()
+            try:
+                ok, frame = cap.read()
+            except Exception:  # 损坏帧 / 截断文件：停止读取，用已分析结果出结论
+                break
             if not ok:
                 break
             if frame_idx % step:
@@ -325,15 +332,25 @@ def analyze_video(
 
             analyzed += 1
             t = frame_idx / src_fps
-            if frame.shape[1] > 512:
-                scale = 512.0 / frame.shape[1]
-                frame = cv2.resize(frame, (512, max(1, int(frame.shape[0] * scale))))
+            try:
+                if frame.shape[1] > 512:
+                    scale = 512.0 / frame.shape[1]
+                    frame = cv2.resize(frame, (512, max(1, int(frame.shape[0] * scale))))
 
-            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+                rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
 
-            ts_ms = max(ts_ms + 1, int(t * 1000))
-            face_result = face_landmarker.detect_for_video(mp_image, ts_ms)
+                ts_ms = max(ts_ms + 1, int(t * 1000))
+                face_result = face_landmarker.detect_for_video(mp_image, ts_ms)
+                inference_errors = 0
+            except Exception as exc:  # 单帧推理失败不致命，连续失败才判定为模型异常
+                inference_errors += 1
+                if inference_errors > 8:
+                    raise PhysicalCheckError(
+                        "MediaPipe 推理连续失败，可能模型文件损坏或运行环境缺库：{}".format(exc)
+                    )
+                frame_idx += 1
+                continue
 
             landmarks = face_result.face_landmarks[0] if face_result.face_landmarks else None
             if landmarks:
