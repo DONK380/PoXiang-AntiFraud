@@ -11,7 +11,7 @@
 [![FastMCP](https://img.shields.io/badge/Protocol-FastMCP-6E40C9)](https://github.com/jlowin/fastmcp)
 [![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-**[🚀 立即在线体验](https://poxiang-antifraud.streamlit.app)** · [架构设计](#-系统架构) · [全链路流转](#-全链路数据流转) · [效果截图](#-效果截图) · [部署指南](#-部署指南从零到一)
+**[🚀 立即在线体验](https://poxiang-antifraud.streamlit.app)** · [架构设计](#-系统架构) · [全链路流转](#-全链路数据流转) · [效果截图](#-效果截图) · [快速开始](#-快速开始本地部署) · [Docker 部署](#-docker-部署从零到一)
 
 </div>
 
@@ -204,7 +204,51 @@ PoXiang-AntiFraud/
 
 ---
 
-## 🚀 部署指南（从零到一）
+## 🚀 快速开始（本地部署）
+
+### 1. 环境准备
+- Python **3.10 及以上**
+- Git
+
+### 2. 克隆仓库
+```bash
+git clone https://github.com/DONK380/PoXiang-AntiFraud.git
+cd PoXiang-AntiFraud
+```
+
+### 3. 创建虚拟环境并安装依赖（推荐）
+```bash
+# Windows
+python -m venv venv
+venv\Scripts\activate
+
+# macOS / Linux
+python3 -m venv venv
+source venv/bin/activate
+
+# 安装依赖
+pip install -r requirements.txt
+```
+
+### 4. 配置密钥（可选）
+项目支持**零配置演示模式**（未填 Key 时自动降级为内置模拟数据，保证开箱即用）。如需体验真实大模型蜜罐与外部手机告警，可采用以下任一方式配置：
+- **方式 A（推荐）**：启动网页后，直接在左侧边栏的密码框中输入 `API Key`、`Base URL`（兼容 OpenAI / DeepSeek / 硅基流动格式）及可选的 `Webhook URL`。
+- **方式 B**：在根目录新建 `.env` 文件（该文件已被 `.gitignore` 严格忽略，绝不会上传）：
+  ```env
+  OPENAI_API_KEY=your_api_key_here
+  OPENAI_BASE_URL=https://api.deepseek.com/v1
+  ALERT_WEBHOOK_URL=https://open.feishu.cn/open-apis/bot/v2/hook/your_token
+  ```
+
+### 5. 启动应用
+```bash
+streamlit run app.py
+```
+启动后浏览器将自动打开 `http://localhost:8501`。
+
+---
+
+## 🐳 Docker 部署（从零到一）
 
 > 这一节面向**第一次接触 Docker** 的读者。命令可以直接复制，每一步都写了「在做什么」和「怎么算成功」。
 > 全程不需要预先安装 Python、数据库或 API Key。
@@ -271,7 +315,7 @@ docker run --rm hello-world   # 期望打印 Hello from Docker!
 | :--- | :--- | :--- |
 | `docker: command not found` | 终端是在安装前打开的，PATH 没刷新 | 关掉终端重开 |
 | `Cannot connect to the Docker daemon` | Docker Desktop 没启动 | 打开它，等托盘鲸鱼图标变绿 |
-| `hello-world` 卡住不动 | 拉不到 Docker Hub | 见第 10 节 Q5（配置代理或直连） |
+| `hello-world` 卡住不动 | 拉不到 Docker Hub | 见第 9 节 Q5（配置代理或直连） |
 
 ---
 
@@ -375,31 +419,7 @@ docker compose logs --tail 50 web
 
 ---
 
-### 7. 不用 Docker 的跑法（本地 Python）
-
-如果只想快速看界面、不想装 Docker：
-
-```bash
-python -m venv venv
-# Windows: venv\Scripts\activate
-# macOS/Linux: source venv/bin/activate
-pip install -r requirements.txt
-streamlit run app.py
-```
-
-浏览器会打开 <http://localhost:8501>。注意这种方式**只有前端**，没有 8000 端口的 FastAPI 服务。
-
-**API Key 是可选的**：不填时自动进入演示模式（RAG 检索 + 模板化反制 + 模拟告警），全链路照样能走通。要体验真实大模型，在侧边栏填 Key，或在根目录建 `.env`：
-
-```env
-OPENAI_API_KEY=your_api_key_here
-OPENAI_BASE_URL=https://api.deepseek.com/v1
-ALERT_WEBHOOK_URL=https://open.feishu.cn/open-apis/bot/v2/hook/your_token
-```
-
----
-
-### 8. 部署到云服务器（进阶）
+### 7. 部署到云服务器（进阶）
 
 #### 8.1 单机部署（最简单）
 
@@ -452,7 +472,7 @@ kubectl get hpa poxiang-api -w
 
 ---
 
-### 9. API 一览
+### 8. API 一览
 
 | 方法 | 路径 | 用途 |
 | :--- | :--- | :--- |
@@ -474,7 +494,7 @@ curl -X POST http://localhost:8000/api/v1/detect/video \
 
 ---
 
-### 10. 常见问题（部署排错）
+### 9. 常见问题（部署排错）
 
 #### Q1：`Cannot connect to the Docker daemon`
 Docker Desktop 没启动。它是手动启动的，**开机不会自动运行**——先打开它，等托盘鲸鱼图标变绿、界面显示 Engine running。
