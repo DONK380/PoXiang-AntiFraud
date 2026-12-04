@@ -27,6 +27,7 @@ import hashlib
 import html
 import io
 import json
+import importlib
 import os
 import random
 import time
@@ -41,6 +42,34 @@ from modules.agent import honeypot_graph, rag_store
 from modules.mcp import bridge as mcp_bridge
 from modules.vision import mediapipe_check as physical_module
 from modules.vision import rppg as rppg_module
+
+# 知识库模块 schema 版本（见 modules/agent/rag_store.py 的 KB_SCHEMA_VERSION）
+KB_SCHEMA_REQUIRED = 2
+
+
+def _ensure_fresh_modules() -> None:
+    """自愈：进程内残留旧版模块时按磁盘源码重载。
+
+    Streamlit 热重载只会重跑 app.py，不会重载被 import 的 modules.*。
+    线上曾因此出现「当前 34 条 / 0 类」——那是 v3 内置话术（34 条、无 categories()）
+    的实例仍在内存里。检测到 schema 版本落后就 reload，避免必须手动 Reboot 应用。
+    """
+    global rag_store, honeypot_graph
+
+    if getattr(rag_store, "KB_SCHEMA_VERSION", 0) >= KB_SCHEMA_REQUIRED:
+        return
+
+    try:
+        rag_store = importlib.reload(rag_store)
+    except Exception:  # 重载失败时继续用旧模块，但页面不能崩
+        return
+    try:  # 工作流直接依赖 rag_store，一并刷新
+        honeypot_graph = importlib.reload(honeypot_graph)
+    except Exception:
+        pass
+
+
+_ensure_fresh_modules()
 
 try:  # reportlab 属于可选重依赖，导入失败时页面仍需可用
     from reportlab.lib import colors as rl_colors
@@ -1092,10 +1121,12 @@ def render_sidebar() -> dict:
         st.divider()
         st.markdown('<div class="px-card-title">运行状态 · STATUS</div>', unsafe_allow_html=True)
         try:
-            rag_stats = rag_store.get_store().stats()
+            _store = rag_store.get_store()
+            rag_stats = _store.stats()
+            doc_count, cat_count = _kb_counts(_store)
             graph_stats = honeypot_graph.graph_status()
             st.caption("RAG：{} · {} 条话术 / {} 类".format(
-                rag_stats["backend"], rag_stats["documents"], rag_stats.get("categories", 0)
+                rag_stats["backend"], doc_count, cat_count
             ))
             st.caption("LangGraph：{}".format("已编排" if graph_stats["langgraph"] else "线性兜底"))
             st.caption("MCP：{}".format("已连接" if graph_stats["mcp_bridge"] else "直连降级"))
@@ -1538,25 +1569,34 @@ def _render_transcript(state) -> None:
 KB_RISK_OPTIONS = {"高危": "high", "中危": "medium", "低危": "low"}
 
 
+def _kb_entries(store) -> list:
+    """取知识库条目列表，兼容不同版本的属性名。"""
+    for attr in ("entries", "docs", "items", "knowledge", "_entries"):
+        value = getattr(store, attr, None)
+        if isinstance(value, (list, tuple)) and value:
+            return list(value)
+    return []
+
+
 def _kb_categories(store) -> list:
     """取知识库分类列表。
 
     兼容性说明：线上曾出现 `'RagStore' object has no attribute 'categories'`——
     成因是进程内缓存了旧版模块（Streamlit 热重载不会重载被 import 的模块）。
-    这里做双重兜底：先调用 categories()，缺失或异常则直接从 entries 推导，
+    这里做双重兜底：先调用 categories()，缺失或异常则直接从条目推导，
     保证沉淀面板不会因为一个元信息方法而整体不可用。
     """
     getter = getattr(store, "categories", None)
     if callable(getter):
         try:
-            cats = [str(c) for c in (getter() or []) if str(c).strip()]
+            cats = [str(c).strip() for c in (getter() or []) if str(c).strip()]
             if cats:
                 return cats
         except Exception:
             pass
 
     cats = []
-    for entry in getattr(store, "entries", []) or []:
+    for entry in _kb_entries(store):
         if not isinstance(entry, dict):
             continue
         name = str(entry.get("category") or "").strip()
@@ -1565,10 +1605,25 @@ def _kb_categories(store) -> list:
     return cats or ["未分类"]
 
 
+def _kb_counts(store) -> tuple:
+    """返回 (条目数, 分类数)，以 store 实际内容为准，避免读到旧 stats 缓存。"""
+    categories = _kb_categories(store)
+    entries = _kb_entries(store)
+    documents = len(entries)
+    if not documents:
+        try:
+            documents = int(store.stats().get("documents", 0))
+        except Exception:
+            documents = 0
+    class_count = len(categories) if categories != ["未分类"] else 0
+    return documents, class_count
+
+
 def _render_kb_sink(state) -> None:
     """RAG 自进化：把本次会话的新套路沉淀进内存知识库，并支持导出 JSON 片段。"""
     store = rag_store.get_store()
     stats = store.stats()
+    doc_count, cat_count = _kb_counts(store)
     result = state.get("hp_result") or {}
     turns = result.get("turns") or []
 
@@ -1576,9 +1631,7 @@ def _render_kb_sink(state) -> None:
     st.markdown('<div class="px-card-title">沉淀新套路 · KNOWLEDGE FLYWHEEL</div>', unsafe_allow_html=True)
     st.caption(
         "把本次会话中新出现的套路提炼为标准条目，实时写入内存知识库；当前 {} 条 / {} 类，"
-        "写入后立即可被检索，并可导出 JSON 合并回主库。".format(
-            stats["documents"], stats.get("categories", 0)
-        )
+        "写入后立即可被检索，并可导出 JSON 合并回主库。".format(doc_count, cat_count)
     )
 
     if st.button("↺ 用本次会话填充", key="kb_prefill", disabled=not turns):
@@ -1595,6 +1648,10 @@ def _render_kb_sink(state) -> None:
     with st.container(border=True):
         c1, c2 = st.columns([2, 1])
         categories = _kb_categories(store)
+        # 热重载后分类列表可能从 ["未分类"] 变成 10 个真实分类，
+        # 旧的选中值若不在新选项里会让 selectbox 报错，先清掉让它回到第一项。
+        if state.get("kb_cat") not in categories:
+            state.pop("kb_cat", None)
         with c1:
             category = st.selectbox("分类", categories, key="kb_cat")
         with c2:

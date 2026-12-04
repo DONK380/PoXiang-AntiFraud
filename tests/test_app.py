@@ -531,3 +531,44 @@ def test_知识库分类_正常Store返回全部10类():
 
     assert len(cats) == 10, "知识库应有 10 个分类，实际 {} 个：{}".format(len(cats), cats)
     assert "AI换脸与拟声冒充" in cats, "分类列表缺少「AI换脸与拟声冒充」"
+
+
+class _OldStoreWithDocs:
+    """模拟更早期的实现：条目挂在 docs 上，且没有 categories()。"""
+
+    def __init__(self):
+        self.docs = [
+            {"category": "冒充公检法"},
+            {"category": "验证码与账户盗刷"},
+        ]
+
+    def stats(self):
+        return {"documents": 2}
+
+
+def test_知识库分类_兼容docs属性名():
+    cats = poxiang._kb_categories(_OldStoreWithDocs())
+
+    assert cats == ["冒充公检法", "验证码与账户盗刷"], "应兼容 docs 属性，实际：{}".format(cats)
+
+
+def test_知识库计数_以条目实际内容为准():
+    # 用独立实例，避免受其他用例向单例 add_entry 的影响
+    store = poxiang.rag_store.RagStore()
+    doc, cat = poxiang._kb_counts(store)
+
+    assert doc == 320, "条目数应读 JSON 语料的 320 条，实际 {}".format(doc)
+    assert cat == 10, "分类数应为 10，实际 {}".format(cat)
+
+
+def test_模块自愈_检测到旧版schema时自动重载():
+    """线上曾出现「34 条 / 0 类」：进程里残留 v3 的 rag_store，热重载不会重载它。"""
+    original = getattr(poxiang.rag_store, "KB_SCHEMA_VERSION", 0)
+    try:
+        poxiang.rag_store.KB_SCHEMA_VERSION = 0          # 伪装成旧版模块
+        poxiang._ensure_fresh_modules()                  # 触发自愈
+        assert getattr(poxiang.rag_store, "KB_SCHEMA_VERSION", 0) >= 2, "旧版模块未被重载"
+        doc, cat = poxiang._kb_counts(poxiang.rag_store.get_store())
+        assert doc >= 320 and cat == 10, "重载后仍读不到 320+ 条 / 10 类：{} / {}".format(doc, cat)
+    finally:
+        poxiang.rag_store.KB_SCHEMA_VERSION = original if original else 2

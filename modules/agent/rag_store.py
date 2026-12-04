@@ -36,6 +36,11 @@ except Exception as exc:  # pragma: no cover - 仅依赖缺失时触发
 DATA_PATH = Path(__file__).resolve().parents[2] / "data" / "antifraud_kb.json"
 COLLECTION_NAME = "poxiang_counter_scripts"
 EMBED_DIM = 512
+
+# 模块 schema 版本：v4 起语料改为 data/antifraud_kb.json（320 条）并新增 categories()。
+# app.py 用它检测「进程内残留旧版模块」并自动重载（Streamlit 热重载不会重载 import 的模块）。
+KB_SCHEMA_VERSION = 2
+KB_MIN_DOCUMENTS = 300
 REQUIRED_FIELDS = (
     "id",
     "category",
