@@ -49,14 +49,15 @@ def main() -> int:
     if len(entries) < MIN_ENTRIES:
         errors.append("条目数 {} 少于下限 {}".format(len(entries), MIN_ENTRIES))
 
-    ids, scripts, scenes = set(), set(), set()
-    categories = {}
+    ids, scripts = set(), set()
+    scenes = {}       # scene -> 出现次数（用于识别变体异常）
+    categories = {}   # category -> 条目数
 
     for index, entry in enumerate(entries):
-        where = "第 {} 条({})".format(index + 1, entry.get("id", "无 id"))
         if not isinstance(entry, dict):
-            errors.append("{} 不是对象".format(where))
+            errors.append("第 {} 条不是对象（实际类型：{}）".format(index + 1, type(entry).__name__))
             continue
+        where = "第 {} 条({})".format(index + 1, entry.get("id", "无 id"))
 
         missing = REQUIRED - set(entry)
         if missing:
