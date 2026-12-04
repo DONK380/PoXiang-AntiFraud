@@ -65,6 +65,10 @@ app = FastAPI(
     version=ENGINE_VERSION,
     contact={"name": "DONK380", "url": "https://github.com/DONK380/PoXiang-AntiFraud"},
     license_info={"name": "MIT"},
+    # 显式关闭 FastAPI 0.165+ 的原生 OpenTelemetry：
+    # 本项目不接 OTEL 采集端，且 chromadb 会注册全局 provider 触发其注入逻辑，
+    # 在 opentelemetry>=1.46 上会因 `_logs.get_logger` 签名变更直接抛 TypeError。
+    telemetry={"tracing": False, "metrics": False, "logs": False},
 )
 
 # 公开演示场景放开跨域；生产环境请收敛为具体域名
