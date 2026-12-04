@@ -505,3 +505,29 @@ def test_蜜罐工作流_输出trace与MCP调用():
     assert "check_threat_intel" in tools, "工作流未调用威胁情报工具"
     levels = {item["level"] for item in result["trace"]}
     assert {"GRAPH", "CALL", "RESPONSE"} <= levels, "trace 缺少完整协议往返记录"
+
+
+class _LegacyStore:
+    """模拟线上旧进程缓存下来的旧版 RagStore：只有 entries，没有 categories()。"""
+
+    def __init__(self):
+        self.entries = [
+            {"category": "冒充公检法"},
+            {"category": "刷单返利与兼职"},
+            {"category": "冒充公检法"},
+            {"category": ""},
+            "不是字典的脏数据",
+        ]
+
+
+def test_知识库分类_旧版Store缺少categories方法时仍可回退():
+    cats = poxiang._kb_categories(_LegacyStore())
+
+    assert cats == ["冒充公检法", "刷单返利与兼职"], "回退逻辑应按首次出现顺序去重并跳过脏数据，实际：{}".format(cats)
+
+
+def test_知识库分类_正常Store返回全部10类():
+    cats = poxiang._kb_categories(poxiang.rag_store.get_store())
+
+    assert len(cats) == 10, "知识库应有 10 个分类，实际 {} 个：{}".format(len(cats), cats)
+    assert "AI换脸与拟声冒充" in cats, "分类列表缺少「AI换脸与拟声冒充」"

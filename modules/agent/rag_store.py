@@ -337,10 +337,12 @@ class RagStore:
     # -- 元信息 -------------------------------------------------------------
 
     def categories(self) -> List[str]:
+        """返回当前知识库的全部分类（按首次出现顺序，跳过空值与缺字段条目）。"""
         seen: List[str] = []
         for entry in self.entries:
-            if entry["category"] not in seen:
-                seen.append(entry["category"])
+            name = str(entry.get("category") or "").strip() if isinstance(entry, dict) else ""
+            if name and name not in seen:
+                seen.append(name)
         return seen
 
     def stats(self) -> Dict:

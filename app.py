@@ -176,7 +176,22 @@ html,body{background-color:#05080F;}
 }
 header[data-testid="stHeader"]{background:transparent;}
 #MainMenu,footer{visibility:hidden;}
-[data-testid="stToolbar"],.stAppToolbar{display:none!important;}
+/* 隐藏顶部工具栏（Deploy / 菜单 / 运行状态），但**不能**用 display:none ——
+   Streamlit 1.68 的「展开侧边栏」按钮 stExpandSidebarButton 是 stToolbar 的子节点，
+   整体隐藏会让侧边栏折叠后再也打不开（API Key 输入框随之消失）。
+   改用 visibility:hidden（保留布局占位），再把展开按钮单独显形。 */
+[data-testid="stToolbar"],.stAppToolbar{visibility:hidden;}
+[data-testid="stToolbar"] [data-testid="stExpandSidebarButton"],
+[data-testid="stToolbar"] [data-testid="stExpandSidebarButton"] *,
+.stAppToolbar [data-testid="stExpandSidebarButton"],
+.stAppToolbar [data-testid="stExpandSidebarButton"] *{
+  visibility:visible!important;opacity:1!important;
+}
+[data-testid="stToolbar"] [data-testid="stExpandSidebarButton"]{display:flex!important;}
+[data-testid="stMainMenu"],[data-testid="stStatusWidget"],[data-testid="stDeployButton"]{display:none!important;}
+/* 侧边栏内的「折叠」按钮默认仅 hover 显示，这里固定为常显，避免找不到入口 */
+[data-testid="stSidebarCollapseButton"],
+[data-testid="stSidebarCollapseButton"] *{visibility:visible!important;opacity:1!important;}
 .block-container{padding-top:1.1rem;padding-bottom:3rem;max-width:1400px;}
 .stApp p,.stApp li,.stApp span,.stApp div{color:inherit;}
 
@@ -1523,6 +1538,33 @@ def _render_transcript(state) -> None:
 KB_RISK_OPTIONS = {"高危": "high", "中危": "medium", "低危": "low"}
 
 
+def _kb_categories(store) -> list:
+    """取知识库分类列表。
+
+    兼容性说明：线上曾出现 `'RagStore' object has no attribute 'categories'`——
+    成因是进程内缓存了旧版模块（Streamlit 热重载不会重载被 import 的模块）。
+    这里做双重兜底：先调用 categories()，缺失或异常则直接从 entries 推导，
+    保证沉淀面板不会因为一个元信息方法而整体不可用。
+    """
+    getter = getattr(store, "categories", None)
+    if callable(getter):
+        try:
+            cats = [str(c) for c in (getter() or []) if str(c).strip()]
+            if cats:
+                return cats
+        except Exception:
+            pass
+
+    cats = []
+    for entry in getattr(store, "entries", []) or []:
+        if not isinstance(entry, dict):
+            continue
+        name = str(entry.get("category") or "").strip()
+        if name and name not in cats:
+            cats.append(name)
+    return cats or ["未分类"]
+
+
 def _render_kb_sink(state) -> None:
     """RAG 自进化：把本次会话的新套路沉淀进内存知识库，并支持导出 JSON 片段。"""
     store = rag_store.get_store()
@@ -1552,7 +1594,7 @@ def _render_kb_sink(state) -> None:
 
     with st.container(border=True):
         c1, c2 = st.columns([2, 1])
-        categories = store.categories() or ["未分类"]
+        categories = _kb_categories(store)
         with c1:
             category = st.selectbox("分类", categories, key="kb_cat")
         with c2:
