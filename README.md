@@ -4,53 +4,45 @@
 
 **基于 rPPG 生物活体信号提取、MediaPipe 物理破防、LangGraph + ChromaDB 蜜罐工作流与 FastMCP 外部工具链的端到端反诈工程方案**
 
-[![在线体验 Demo](https://img.shields.io/badge/%E5%9C%A8%E7%BA%BF%E4%BD%93%E9%AA%8C-Demo-FF4B4B?logo=streamlit&logoColor=white)](https://poxiang-antifraud.streamlit.app)
+[![在线体验（国内直连）](https://img.shields.io/badge/%E5%9C%A8%E7%BA%BF%E4%BD%93%E9%AA%8C-%E5%9B%BD%E5%86%85%E7%9B%B4%E8%BF%9E-22d3ee?style=for-the-badge)](https://www.modelscope.cn/studios/Ljr93311/PoXiang-AntiFraud)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-blue?logo=python)](https://www.python.org/)
-[![Streamlit](https://img.shields.io/badge/Streamlit-1.35%2B-FF4B4B?logo=streamlit)](https://streamlit.io/)
-[![LangGraph](https://img.shields.io/badge/Orchestration-LangGraph-1C3C3C)](https://langchain-ai.github.io/langgraph/)
-[![FastMCP](https://img.shields.io/badge/Protocol-FastMCP-6E40C9)](https://github.com/jlowin/fastmcp)
+[![Vue 3](https://img.shields.io/badge/Vue-3.5-42b883?logo=vuedotjs)](https://vuejs.org/)
+[![FastAPI](https://img.shields.io/badge/FastAPI-0.115-009688?logo=fastapi)](https://fastapi.tiangolo.com/)
+[![Docker](https://img.shields.io/badge/Docker-%E5%8D%95%E5%AE%B9%E5%99%A8-2496ED?logo=docker)](https://www.docker.com/)
+[![K8s](https://img.shields.io/badge/K8s-HPA%20Ready-326CE5?logo=kubernetes)](k8s/)
 [![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-**[🚀 立即在线体验](https://poxiang-antifraud.streamlit.app)** · [架构设计](#-系统架构) · [全链路流转](#-全链路数据流转) · [效果截图](#-效果截图) · [界面预览](#-界面预览) · [一条命令启动](#-一条命令启动) · [系统架构](#-系统架构) · [API 接口表](#-api-接口表)
+**[🚀 在线体验（国内直连）](https://www.modelscope.cn/studios/Ljr93311/PoXiang-AntiFraud)** · [界面预览](#-界面预览) · [一条命令启动](#-一条命令启动) · [系统架构](#-系统架构) · [API 接口表](#-api-接口表) · [Docker 部署](#-docker-部署从零到一)
 
 </div>
 
-> **当前进度：v5.0 云原生版** — 在 v4.0 全链路能力之上，新增 Vue 3 + FastAPI 单容器全栈界面、K8s（Deployment / Service / HPA）清单与 CI 静态校验；MediaPipe 模型预置进镜像，首次鉴伪从 85 秒降到约 4 秒；Streamlit Cloud 公网部署保持不变。
+> **v5.0 · Vue 3 + FastAPI 单容器融合架构** — 一个镜像同时托管 Vue 3 前端与 FastAPI 服务（同源、无跨域），11MB MediaPipe 模型预置进镜像，首次鉴伪 **约 4 秒**（v4 需等 85 秒下载）；K8s 三份清单通过 `kubeconform -strict` 静态校验。Streamlit 版作为双轨保留，不再作为主入口。
 
 ---
 
 ## 📸 界面预览
 
-> 截图取自本地运行实例，使用内置演示数据（不含真实受害者素材）。
+> 截图取自本地实跑实例（1440×900），使用仓库内置演示样本，不含真实受害者素材。
 
-**Vue 3 全栈界面**（`docker compose up -d --build` 后访问 <http://localhost:8080>）：
+**① 总览** — 一句话定位、8 个技术栈徽章、实时知识库 KPI、四张能力卡片
 
-![Vue 总览](docs/images/05-vue-home.png)
+![总览首页](docs/images/01-overview.png)
 
-| 云原生观测台 | 活体鉴伪 |
-| :---: | :---: |
-| ![观测台](docs/images/06-vue-cloud.png) | ![鉴伪](docs/images/07-vue-liveness.png) |
+**② 活体与物理破防鉴伪** — rPPG 实测波形 vs 参考波、频谱峰值、风险拆解、物理事件表
 
-<details>
-<summary>展开查看 Streamlit 双轨界面（<code>:8501</code>）</summary>
+![活体鉴伪](docs/images/02-liveness.png)
 
-**① 活体与物理破防鉴伪** — rPPG 实测波形 vs 基准波、BPM / SNR / 综合风险、异常时间戳
+**③ AI 蜜罐 + MCP 追踪** — 多轮周旋、意图识别、涉诈情报与 MCP 调用链
 
-![rPPG 心率波形与物理破防](docs/images/01-liveness.png)
+![AI 蜜罐](docs/images/03-honeypot.png)
 
-**② AI 蜜罐 + MCP 协议追踪** — AI 替身周旋、收款账号情报与底部 MCP 终端日志
+**④ 司法级哈希举证** — SHA-256 哈希链，prev / hash 逐块固化，可一键导出
 
-![蜜罐对话与 MCP 终端](docs/images/02-honeypot-mcp.png)
+![司法举证](docs/images/04-evidence.png)
 
-**③ 司法级举证报告** — 由 MCP 工具生成、SHA-256 归档并可直接下载
+**⑤ 云原生观测台 + 知识飞轮** — 真实 CPU / 内存 / 探针延迟、HPA 扩缩容沙盘、RAG 检索与沉淀
 
-![司法级举证报告](docs/images/03-evidence-report.png)
-
-**④ RAG 自进化飞轮** — 会话中新套路一键沉淀入库（320 → 321 条热更新）并导出 JSON
-
-![知识飞轮](docs/images/04-knowledge-flywheel.png)
-
-</details>
+![云原生观测台](docs/images/05-cloud.png)
 
 ---
 
@@ -76,16 +68,18 @@ docker compose up -d --build
 
 ```mermaid
 graph TD
-    A[用户上传视频 / 实时交互] --> B[Streamlit 暗黑风前端界面]
-    
+    A[浏览器 / 第三方系统] --> B[Vue 3 前端<br/>5 个路由页 · 深色科技风]
+    B -->|同源 /api/v1| API[FastAPI 网关<br/>CORS · X-Process-Time · 异常兜底 · SPA 托管]
+    S[Streamlit 双轨界面 :8501] -.->|可选| API
+
     subgraph 视觉与信号处理层
-        B --> C1[OpenCV + NumPy/SciPy<br/>rPPG 绿通道 FFT 心率提取]
-        B --> C2[MediaPipe FaceMesh<br/>侧脸/遮挡物理穿帮检测]
+        API --> C1[OpenCV + NumPy/SciPy<br/>rPPG 绿通道 FFT 心率提取]
+        API --> C2[MediaPipe FaceMesh<br/>侧脸/遮挡物理穿帮检测]
     end
-    
+
     subgraph 智能体编排层
-        B --> D1[LangGraph 状态机工作流]
-        D1 <--> D2[(ChromaDB<br/>反诈话术 RAG 知识库)]
+        API --> D1[LangGraph 状态机工作流]
+        D1 <--> D2[(ChromaDB<br/>320 条反诈话术 RAG)]
         D1 --> D3[正则提取涉诈账号/链接]
     end
     
@@ -202,12 +196,13 @@ curl -X POST http://localhost:8080/api/v1/detect/video \
 
 | 模块分层 | 核心技术 / 依赖库 | 选型理由 |
 | :--- | :--- | :--- |
-| **前端交互与可视化** | `Streamlit`、`Plotly` | 纯 Python 快速构建响应式暗黑风风控大屏，原生支持交互式波形图与云端一键托管 |
+| **前端交互与可视化** | `Vue 3`、`Vite`、`Vue Router` | 5 个路由页的深色科技风 SPA；直接以 SVG 绘制 rPPG 波形与频谱，零图表库依赖；构建产物由 FastAPI 同源托管 |
+| **双轨前端（保留）** | `Streamlit`、`Plotly` | 保留完整业务流与 PDF 举证报告，便于快速迭代与对照验证 |
 | **生物信号与视觉** | `OpenCV (headless)`、`NumPy`、`SciPy`、`MediaPipe` | 轻量化 CPU 即可实时运行，无需昂贵 GPU；`headless` 版本完美适配 Linux 云端部署 |
 | **RAG 与 Agent 编排** | `LangGraph`、`ChromaDB`、`OpenAI SDK` | 状态机精准控制蜜罐周旋流转，避免大模型失控；兼容 DeepSeek/硅基流动等主流接口 |
 | **外部工具协议** | `FastMCP`、`Requests`、`ReportLab / FPDF2` | 基于标准 MCP 协议实现 AI 能力与外部通知/文件系统的彻底解耦，易于扩展 |
 | **微服务接口层** | `FastAPI`、`Uvicorn`、`Pydantic` | 自动生成 OpenAPI/Swagger；Pydantic 做入参校验；CPU 密集任务走线程池不阻塞事件循环 |
-| **云原生基础设施** | `Docker`、`docker compose`、`Kubernetes (HPA)` | 单镜像双角色部署；探针 + 资源配额 + 2–6 副本弹性伸缩，应对视频鉴伪算力洪峰 |
+| **云原生基础设施** | `Docker`（两阶段构建）、`docker compose`、`Kubernetes (HPA)` | node 阶段编译前端 → python 阶段运行并预置 11MB 模型；探针 + 配额 + 2–6 副本弹性伸缩 |
 
 ---
 
@@ -262,7 +257,9 @@ PoXiang-AntiFraud/
 
 ---
 
-## 🚀 快速开始（本地部署）
+## 🧪 本地 Python 调试（可选）
+
+> 只是想跑起来看效果，请直接用上面的 [一条命令启动](#-一条命令启动)。本节面向需要改代码 / 断点调试的开发者。
 
 ### 1. 环境准备
 - Python **3.10 及以上**

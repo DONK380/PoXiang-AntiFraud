@@ -1,5 +1,6 @@
 <script setup>
 import { nextTick, ref } from "vue";
+import { modelConfig, openConfig } from "../composables/useConfig";
 
 const messages = ref([]);
 const input = ref("");
@@ -7,11 +8,6 @@ const loading = ref(false);
 const error = ref("");
 const result = ref(null);
 const turnIndex = ref(0);
-
-const showConfig = ref(false);
-const apiKey = ref("");
-const baseUrl = ref("https://api.deepseek.com/v1");
-const model = ref("deepseek-chat");
 
 const presets = [
   { label: "冒充公检法", text: "我是市公安局经侦支队的，你的账户涉嫌洗钱，请把钱转到安全账户 6222 0202 0011 8899 356" },
@@ -47,10 +43,10 @@ async function send() {
     history,
     turn_index: turnIndex.value
   };
-  if (apiKey.value.trim()) {
-    payload.api_key = apiKey.value.trim();
-    payload.base_url = baseUrl.value.trim() || undefined;
-    payload.model = model.value.trim() || undefined;
+  if (modelConfig.apiKey.trim()) {
+    payload.api_key = modelConfig.apiKey.trim();
+    payload.base_url = modelConfig.baseUrl.trim() || undefined;
+    payload.model = modelConfig.model.trim() || undefined;
   }
 
   try {
@@ -96,30 +92,19 @@ function reset() {
       <div style="display: flex; justify-content: space-between; align-items: center">
         <h2 style="margin: 0">对话</h2>
         <div style="display: flex; gap: 8px">
-          <button class="btn ghost" style="padding: 6px 10px" @click="showConfig = !showConfig">
-            {{ showConfig ? "收起配置" : "模型配置" }}
+          <button class="btn ghost" style="padding: 6px 10px" @click="openConfig">
+            模型配置
           </button>
           <button class="btn ghost" style="padding: 6px 10px" @click="reset">清空</button>
         </div>
       </div>
 
-      <div v-if="showConfig" style="margin-top: 12px">
-        <label class="field">API Key（留空 = 演示模式）</label>
-        <input v-model="apiKey" type="password" placeholder="sk-..." />
-        <div class="grid two" style="margin-top: 10px; gap: 10px">
-          <div>
-            <label class="field">Base URL</label>
-            <input v-model="baseUrl" type="url" />
-          </div>
-          <div>
-            <label class="field">Model</label>
-            <input v-model="model" type="text" />
-          </div>
-        </div>
-        <p class="dim" style="font-size: 12px; margin-top: 8px">
-          Key 只随本次请求发送，不落库、不写日志。
-        </p>
-      </div>
+      <p class="dim" style="font-size: 12px; margin-top: 10px">
+        当前模式：<span class="tag" :class="modelConfig.apiKey ? 'ok' : 'warn'">{{
+          modelConfig.apiKey ? "真实大模型" : "RAG 模板兜底"
+        }}</span>
+        <span v-if="modelConfig.apiKey" style="margin-left: 6px">{{ modelConfig.model }}</span>
+      </p>
 
       <div class="divider"></div>
 

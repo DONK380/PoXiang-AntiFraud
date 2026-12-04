@@ -77,6 +77,38 @@ const riskTag = computed(() => {
   if (r >= 30) return "warn";
   return "ok";
 });
+
+const physicalRisk = computed(() => Number(result.value?.physical?.risk_score ?? 50));
+const qualityGap = computed(() => Number(((1 - (result.value?.liveness?.quality ?? 1)) * 100).toFixed(1)));
+const physicalPart = computed(() => Number((physicalRisk.value * 0.7).toFixed(1)));
+const gapPart = computed(() => Number((qualityGap.value * 0.3).toFixed(1)));
+
+function toPath(arr, width = 600, height = 140) {
+  if (!arr || arr.length < 2) return "";
+  const max = Math.max(...arr.map((v) => Math.abs(v))) || 1;
+  const step = width / (arr.length - 1);
+  return arr
+    .map((v, i) => `${i ? "L" : "M"}${(i * step).toFixed(1)},${(height / 2 - (v / max) * (height / 2 - 10)).toFixed(1)}`)
+    .join(" ");
+}
+
+const wavePath = computed(() => toPath(result.value?.signal?.wave));
+const refPath = computed(() => toPath(result.value?.signal?.reference));
+const barStep = computed(() => 600 / Math.max(1, result.value?.signal?.spectrum?.mags?.length || 1));
+const peakX = computed(() => {
+  const spec = result.value?.signal?.spectrum;
+  if (!spec?.freqs?.length) return 0;
+  let idx = 0;
+  let dist = Infinity;
+  spec.freqs.forEach((f, i) => {
+    const d = Math.abs(f - spec.peak_hz);
+    if (d < dist) {
+      dist = d;
+      idx = i;
+    }
+  });
+  return (idx + 0.5) * barStep.value;
+});
 </script>
 
 <template>
@@ -174,6 +206,59 @@ const riskTag = computed(() => {
 
         <div class="divider"></div>
 
+        <h3>风险拆解</h3>
+        <div class="breakdown">
+          <div class="row">
+            <span>物理破防 {{ physicalRisk }}</span>
+            <span class="dim">× 70%</span>
+            <strong>{{ physicalPart }}</strong>
+          </div>
+          <div class="row">
+            <span>信号质量缺口 {{ qualityGap }}</span>
+            <span class="dim">× 30%</span>
+            <strong>{{ gapPart }}</strong>
+          </div>
+          <div class="row total">
+            <span>综合风险（加权后）</span>
+            <span></span>
+            <strong :style="{ color: riskColor }">{{ result.risk_score }}</strong>
+          </div>
+        </div>
+
+        <div class="divider"></div>
+
+        <h3>rPPG 波形与频谱</h3>
+        <template v-if="result.signal">
+          <svg viewBox="0 0 600 140" class="chart" preserveAspectRatio="none">
+            <path :d="wavePath" fill="none" stroke="#22d3ee" stroke-width="1.6" />
+            <path :d="refPath" fill="none" stroke="#8b5cf6" stroke-width="1.2" stroke-dasharray="4 4" />
+          </svg>
+          <div class="legend">
+            <span class="line cyan"></span>实测脉搏波
+            <span class="line violet"></span>参考波（虚线）
+          </div>
+
+          <svg viewBox="0 0 600 110" class="chart" preserveAspectRatio="none" style="margin-top: 8px">
+            <g v-for="(m, i) in result.signal.spectrum.mags" :key="i">
+              <rect
+                :x="i * barStep"
+                :y="100 - m * 88"
+                :width="Math.max(2, barStep - 2)"
+                :height="m * 88"
+                fill="rgba(34, 211, 238, 0.55)"
+              />
+            </g>
+            <line :x1="peakX" y1="0" :x2="peakX" y2="100" stroke="#f87171" stroke-width="1" stroke-dasharray="3 3" />
+          </svg>
+          <div class="legend">
+            频谱峰值 <strong>{{ (result.signal.spectrum.peak_hz * 60).toFixed(0) }}</strong> BPM
+            <span class="dim">（0.5–3.5 Hz 频段内最大幅值）</span>
+          </div>
+        </template>
+        <p v-else class="dim">本次未返回波形数据（rPPG 降级或信号不足）</p>
+
+        <div class="divider"></div>
+
         <h3>物理破防事件</h3>
         <p v-if="!result.physical" class="dim">本次未拿到物理检测结果</p>
         <template v-else>
@@ -204,3 +289,62 @@ const riskTag = computed(() => {
     </div>
   </div>
 </template>
+
+<style scoped>
+.chart {
+  width: 100%;
+  height: 140px;
+  background: #060d18;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+
+.legend {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--muted);
+  margin-top: 6px;
+}
+
+.line {
+  width: 18px;
+  height: 2px;
+  display: inline-block;
+}
+
+.line.cyan {
+  background: #22d3ee;
+}
+
+.line.violet {
+  background: #8b5cf6;
+}
+
+.breakdown {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 13px;
+}
+
+.breakdown .row {
+  display: grid;
+  grid-template-columns: 1fr auto 72px;
+  gap: 10px;
+  padding: 8px 10px;
+  background: #0a1322;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
+.breakdown .row.total {
+  border-color: rgba(34, 211, 238, 0.35);
+}
+
+.breakdown strong {
+  text-align: right;
+  font-family: var(--mono);
+}
+</style>

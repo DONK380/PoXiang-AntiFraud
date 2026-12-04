@@ -53,6 +53,8 @@ RUN python -m pip install --upgrade pip \
 COPY api/ ./api/
 COPY modules/ ./modules/
 COPY data/ ./data/
+# 演示样本（370KB，<5MB）：前端「一键加载演示样本」直接读 /app/assets/demo
+COPY assets/ ./assets/
 COPY app.py ./
 COPY .streamlit/ ./.streamlit/
 COPY scripts/prefetch_models.py ./scripts/prefetch_models.py

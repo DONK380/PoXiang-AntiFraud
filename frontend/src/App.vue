@@ -1,5 +1,7 @@
 <script setup>
 import { onMounted, onUnmounted, ref } from "vue";
+import ConfigModal from "./components/ConfigModal.vue";
+import { modelConfig, openConfig } from "./composables/useConfig";
 
 const online = ref(null);
 const version = ref("");
@@ -47,6 +49,11 @@ onUnmounted(() => {
           <RouterLink class="nav-link" to="/cloud">云原生观测台</RouterLink>
         </nav>
 
+        <button class="btn ghost config-btn" @click="openConfig">
+          <span class="dot" :class="modelConfig.apiKey ? 'on' : ''"></span>
+          {{ modelConfig.apiKey ? "模型已配置" : "模型配置" }}
+        </button>
+
         <div class="nav-status">
           <span class="dot" :class="online === null ? '' : online ? 'on' : 'off'"></span>
           <span v-if="online === null">probe…</span>
@@ -55,6 +62,8 @@ onUnmounted(() => {
         </div>
       </div>
     </header>
+
+    <ConfigModal />
 
     <main class="page">
       <RouterView />
@@ -65,3 +74,12 @@ onUnmounted(() => {
     </footer>
   </div>
 </template>
+
+<style scoped>
+.config-btn {
+  padding: 6px 11px;
+  font-size: 12.5px;
+  gap: 7px;
+  white-space: nowrap;
+}
+</style>

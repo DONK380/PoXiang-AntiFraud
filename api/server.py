@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import psutil
-from fastapi import FastAPI, File, HTTPException, Request, UploadFile
+from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
@@ -45,7 +45,9 @@ STARTED_AT = time.time()
 # Vue 构建产物（多阶段镜像中由 node 阶段产出）；不存在时退化为纯 API 服务
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 FRONTEND_DIST = PROJECT_ROOT / "frontend" / "dist"
-SAMPLES_DIR = PROJECT_ROOT / "test_samples"
+# 演示样本优先取仓库内置 assets/demo（随镜像分发），退化到本地 test_samples
+_BUILTIN_SAMPLES = PROJECT_ROOT / "assets" / "demo"
+SAMPLES_DIR = _BUILTIN_SAMPLES if _BUILTIN_SAMPLES.is_dir() else PROJECT_ROOT / "test_samples"
 
 ALLOWED_SUFFIXES = {".mp4", ".mov", ".avi", ".mkv", ".webm"}
 MAX_UPLOAD_BYTES = 500 * 1024 * 1024  # 与 Streamlit 侧 maxUploadSize 保持一致
@@ -148,6 +150,21 @@ class PhysicalReport(BaseModel):
     error: Optional[str] = Field(default=None, description="物理检测失败时的原因")
 
 
+class SignalSpectrum(BaseModel):
+    freqs: List[float] = Field(default_factory=list, description="频率轴（Hz）")
+    mags: List[float] = Field(default_factory=list, description="归一化幅值")
+    peak_hz: float = Field(default=0.0, description="峰值频率")
+
+
+class SignalPayload(BaseModel):
+    """rPPG 波形与频谱：供前端绘制真实曲线，而不是示意动画。"""
+
+    times: List[float] = Field(default_factory=list)
+    wave: List[float] = Field(default_factory=list)
+    reference: List[float] = Field(default_factory=list)
+    spectrum: SignalSpectrum = Field(default_factory=SignalSpectrum)
+
+
 class DetectResponse(BaseModel):
     request_id: str
     engine: str
@@ -156,6 +173,7 @@ class DetectResponse(BaseModel):
     verdict: str
     liveness: LivenessReport
     physical: Optional[PhysicalReport] = None
+    signal: Optional[SignalPayload] = Field(default=None, description="波形 / 频谱（缺失时为 null）")
     warnings: List[str] = Field(default_factory=list)
 
 
@@ -197,6 +215,15 @@ class KbEvolveResponse(BaseModel):
     entry: Dict[str, Any]
     kb: KbStats
     message: str
+
+class KbSearchResponse(BaseModel):
+    query: str
+    results: List[Dict[str, Any]] = Field(default_factory=list)
+    kb: KbStats
+
+class KbRecentResponse(BaseModel):
+    items: List[Dict[str, Any]] = Field(default_factory=list)
+    kb: KbStats
 
 
 # ---------------------------------------------------------------------------
@@ -251,6 +278,54 @@ def _process_snapshot() -> Dict[str, Any]:
         }
     except Exception as exc:  # 资源采集失败不能拖垮探针
         return {"error": type(exc).__name__}
+
+
+def _signal_payload(result) -> Optional[SignalPayload]:
+    """把 rPPG 结果里的波形 / 参考波 / 频谱压缩成前端可绘制的小数组。"""
+    try:
+        import numpy as np
+
+        wave = np.asarray(getattr(result, "waveform", []), dtype=float).ravel()
+        ref = np.asarray(getattr(result, "reference", []), dtype=float).ravel()
+        times = np.asarray(getattr(result, "times", []), dtype=float).ravel()
+        if wave.size < 8:
+            return None
+
+        fs = float(getattr(result, "fps", 15.0) or 15.0)
+
+        def downsample(arr: np.ndarray, count: int = 160) -> List[float]:
+            if arr.size <= count:
+                return [round(float(v), 4) for v in arr]
+            idx = np.linspace(0, arr.size - 1, count).astype(int)
+            return [round(float(arr[i]), 4) for i in idx]
+
+        n = int(min(wave.size, 512))
+        seg = wave[-n:] * np.hanning(n)
+        mags = np.abs(np.fft.rfft(seg))
+        freqs = np.fft.rfftfreq(n, d=1.0 / fs)
+        mask = (freqs >= 0.5) & (freqs <= 3.5)
+        band_f, band_m = freqs[mask], mags[mask]
+
+        if band_m.size:
+            peak_hz = float(band_f[int(np.argmax(band_m))])
+            band_m = band_m / (float(band_m.max()) or 1.0)
+            step = max(1, band_m.size // 48)
+            band_f, band_m = band_f[::step], band_m[::step]
+        else:
+            peak_hz = float(result.bpm) / 60.0
+
+        return SignalPayload(
+            times=downsample(times),
+            wave=downsample(wave),
+            reference=downsample(ref),
+            spectrum=SignalSpectrum(
+                freqs=[round(float(x), 3) for x in band_f],
+                mags=[round(float(x), 3) for x in band_m],
+                peak_hz=round(peak_hz, 3),
+            ),
+        )
+    except Exception:  # 波形是可选的展示层数据，失败不影响检测结论
+        return None
 
 
 def _combined_risk(liveness, physical) -> tuple:
@@ -425,6 +500,7 @@ async def detect_video(file: UploadFile = File(..., description="mp4 / mov / avi
                 truncated=bool(rppg_result.truncated),
             ),
             physical=physical_payload,
+            signal=_signal_payload(rppg_result),
             warnings=warnings,
         )
     finally:
@@ -507,6 +583,46 @@ def kb_evolve(payload: KbEvolveRequest) -> KbEvolveResponse:
         kb=_kb_stats(),
         message="已写入 {}，热更新立即生效".format(entry.get("id", "")),
     )
+
+
+@app.get(
+    "/api/v1/kb/search",
+    response_model=KbSearchResponse,
+    tags=["知识库"],
+    summary="语义检索反诈话术",
+)
+def kb_search(
+    q: str = Query(..., min_length=1, max_length=200, description="检索语句"),
+    top_k: int = Query(3, ge=1, le=10),
+) -> KbSearchResponse:
+    """供前端「知识飞轮」面板做实时检索，返回场景、话术与反制策略。"""
+    results = rag_store.get_store().search(q, top_k=top_k)
+    return KbSearchResponse(query=q, results=results, kb=_kb_stats())
+
+
+@app.get(
+    "/api/v1/kb/recent",
+    response_model=KbRecentResponse,
+    tags=["知识库"],
+    summary="最近沉淀条目",
+)
+def kb_recent(limit: int = Query(8, ge=1, le=50)) -> KbRecentResponse:
+    """返回最近写入知识库的条目（含 320 条基线语料），用于飞轮面板展示。"""
+    store = rag_store.get_store()
+    entries = list(getattr(store, "entries", []))
+    items: List[Dict[str, Any]] = []
+    for entry in entries[-limit:][::-1]:
+        items.append(
+            {
+                "id": entry.get("id", ""),
+                "scene": entry.get("scene", ""),
+                "category": entry.get("category", ""),
+                "risk_level": entry.get("risk_level") or entry.get("risk") or "medium",
+                "keywords": list(entry.get("keywords", []) or [])[:6],
+                "counter_strategy": str(entry.get("counter_strategy", ""))[:120],
+            }
+        )
+    return KbRecentResponse(items=items, kb=_kb_stats())
 
 
 # ---------------------------------------------------------------------------

@@ -1140,7 +1140,7 @@ def render_sidebar() -> dict:
             "⌥ GitHub 仓库 · DONK380/PoXiang-AntiFraud</a>",
             unsafe_allow_html=True,
         )
-        st.caption("MIT License · v4.0 · 在线体验：poxiang-antifraud.streamlit.app")
+        st.caption("MIT License · v5.0 · 在线体验（国内直连）：modelscope.cn/studios/Ljr93311/PoXiang-AntiFraud")
 
     return {"api_key": api_key, "base_url": base_url, "model": model, "webhook": webhook}
 

@@ -40,8 +40,6 @@ services:
       # 命名卷存放 MediaPipe 模型：镜像已预置，卷首次创建时会继承镜像内容；
       # 之后独立于镜像演进，重建容器不必重新下载。
       - poxiang-models:/app/models
-      # 本地演示视频（仓库未收录，.gitignore 排除）：存在时前端「一键加载演示样本」可用
-      - ./test_samples:/app/test_samples:ro
     # ---- 云原生运行时约束（Docker 侧即可生效）----
     init: true                      # 作为 PID 1 收割僵尸进程，信号能透传给 uvicorn
     stop_grace_period: 30s          # 优雅停机：给在途视频请求留 30s

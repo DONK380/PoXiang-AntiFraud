@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onMounted, onUnmounted, ref } from "vue";
+import { computed, onMounted, onUnmounted, reactive, ref } from "vue";
 
 const health = ref(null);
 const latency = ref(null);
@@ -57,6 +57,94 @@ const scaleReason = computed(() => {
 });
 
 const res = computed(() => health.value?.resources || {});
+
+/* ---------------- 知识飞轮 ---------------- */
+const recent = ref([]);
+const searchQuery = ref("冒充公检法要求转账");
+const searchResults = ref([]);
+const searching = ref(false);
+const flywheelMsg = ref("");
+const evolving = ref(false);
+
+const evolve = reactive({
+  scene: "",
+  scam_script: "",
+  counter_strategy: "",
+  category: "未分类",
+  risk_level: "high",
+  keywords: ""
+});
+
+async function loadRecent() {
+  try {
+    const res2 = await fetch("/api/v1/kb/recent?limit=6", { cache: "no-store" });
+    const data = await res2.json();
+    recent.value = data.items || [];
+  } catch (err) {
+    recent.value = [];
+  }
+}
+
+async function doSearch() {
+  const q = searchQuery.value.trim();
+  if (!q) return;
+  searching.value = true;
+  flywheelMsg.value = "";
+  try {
+    const res2 = await fetch(`/api/v1/kb/search?q=${encodeURIComponent(q)}&top_k=3`);
+    const data = await res2.json();
+    if (!res2.ok) throw new Error(data.detail || `HTTP ${res2.status}`);
+    searchResults.value = data.results || [];
+  } catch (err) {
+    flywheelMsg.value = `检索失败：${err.message}`;
+  } finally {
+    searching.value = false;
+  }
+}
+
+async function submitEvolve() {
+  if (!evolve.scene.trim() || !evolve.scam_script.trim() || !evolve.counter_strategy.trim()) {
+    flywheelMsg.value = "场景、话术、反制策略三项都要填";
+    return;
+  }
+  evolving.value = true;
+  flywheelMsg.value = "";
+  try {
+    const body = {
+      scene: evolve.scene.trim(),
+      scam_script: evolve.scam_script.trim(),
+      counter_strategy: evolve.counter_strategy.trim(),
+      category: evolve.category.trim() || "未分类",
+      risk_level: evolve.risk_level,
+      keywords: evolve.keywords
+        .split(/[,，\s]+/)
+        .map((k) => k.trim())
+        .filter(Boolean)
+    };
+    const res2 = await fetch("/api/v1/kb/evolve", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body)
+    });
+    const data = await res2.json();
+    if (!res2.ok) throw new Error(data.detail || `HTTP ${res2.status}`);
+    flywheelMsg.value = `已沉淀 ${data.entry.id}，知识库 ${data.kb.documents} 条（热更新生效）`;
+    evolve.scene = "";
+    evolve.scam_script = "";
+    evolve.counter_strategy = "";
+    evolve.keywords = "";
+    await loadRecent();
+    await refresh();
+  } catch (err) {
+    flywheelMsg.value = `沉淀失败：${err.message}`;
+  } finally {
+    evolving.value = false;
+  }
+}
+
+onMounted(() => {
+  loadRecent();
+});
 </script>
 
 <template>
@@ -183,4 +271,80 @@ const res = computed(() => health.value?.resources || {});
       </tbody>
     </table>
   </div>
+  <div class="panel">
+    <div style="display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: 8px">
+      <h2 style="margin: 0">知识飞轮 · KNOWLEDGE FLYWHEEL</h2>
+      <span class="mono dim">
+        {{ health?.kb?.documents ?? "—" }} 条 / {{ health?.kb?.categories ?? "—" }} 类 · {{ health?.kb?.backend || "—" }}
+      </span>
+    </div>
+    <p class="muted" style="margin-top: 8px">
+      检索命中 → 人工确认 → 一键沉淀 → 立刻被后续对话检索，形成自进化闭环。新增条目在进程内热更新，无需重启。
+    </p>
+
+    <div class="grid two" style="gap: 16px">
+      <div>
+        <label class="field">语义检索（字符 n-gram 向量 + 词法回退）</label>
+        <div style="display: flex; gap: 8px">
+          <input v-model="searchQuery" placeholder="冒充公检法 / 刷单返利 / 杀猪盘" @keydown.enter="doSearch" />
+          <button class="btn primary" :disabled="searching" @click="doSearch">
+            {{ searching ? "检索中…" : "检索" }}
+          </button>
+        </div>
+
+        <div v-if="searchResults.length" style="margin-top: 12px; display: flex; flex-direction: column; gap: 8px">
+          <article v-for="r in searchResults" :key="r.id" class="hit">
+            <div style="display: flex; justify-content: space-between; gap: 8px">
+              <strong style="font-size: 13.5px">{{ r.scene }}</strong>
+              <span class="tag" :class="r.risk === 'high' ? 'bad' : r.risk === 'low' ? 'ok' : 'warn'">
+                {{ r.category || "未分类" }}
+              </span>
+            </div>
+            <div class="dim" style="font-size: 12px; margin-top: 4px">反制：{{ r.counter }}</div>
+          </article>
+        </div>
+        <p v-else class="dim" style="margin-top: 12px">输入关键词检索，例如「冒充公检法」「刷单返利」</p>
+
+        <div class="divider"></div>
+        <h3>最近沉淀</h3>
+        <div class="log" style="max-height: 200px">
+          <div v-for="item in recent" :key="item.id">
+            <span class="t">{{ item.id }}</span>
+            {{ item.scene }}
+            <span class="dim">· {{ item.category }}</span>
+          </div>
+          <div v-if="!recent.length" class="dim">暂无条目</div>
+        </div>
+      </div>
+
+      <div>
+        <label class="field">沉淀一条新套路（写入后立即参与检索）</label>
+        <input v-model="evolve.scene" placeholder="场景名称，如：冒充快递理赔" />
+        <textarea v-model="evolve.scam_script" placeholder="诈骗话术原文" style="margin-top: 8px"></textarea>
+        <textarea v-model="evolve.counter_strategy" placeholder="反制策略" style="margin-top: 8px"></textarea>
+        <div class="grid two" style="gap: 8px; margin-top: 8px">
+          <input v-model="evolve.category" placeholder="分类" />
+          <select v-model="evolve.risk_level">
+            <option value="high">高风险</option>
+            <option value="medium">中风险</option>
+            <option value="low">低风险</option>
+          </select>
+        </div>
+        <input v-model="evolve.keywords" placeholder="关键词，逗号分隔" style="margin-top: 8px" />
+        <button class="btn primary" style="margin-top: 12px; width: 100%" :disabled="evolving" @click="submitEvolve">
+          {{ evolving ? "写入中…" : "沉淀进知识库" }}
+        </button>
+        <p v-if="flywheelMsg" class="notice" style="margin-top: 10px">{{ flywheelMsg }}</p>
+      </div>
+    </div>
+  </div>
 </template>
+
+<style scoped>
+.hit {
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: #0a1322;
+}
+</style>

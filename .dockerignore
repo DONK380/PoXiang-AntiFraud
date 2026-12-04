@@ -34,6 +34,8 @@ test_samples/
 models/
 evidence/
 *.mp4
+!assets/demo/
+!assets/demo/*.mp4
 *.avi
 *.mov
 *.mkv
