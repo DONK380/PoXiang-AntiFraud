@@ -68,6 +68,23 @@
 
 ---
 
+## 🎬 三分钟演示路径
+
+不想读文档？按这个顺序点，三分钟看完所有能力：
+
+| # | 操作 | 你会看到 |
+| :--- | :--- | :--- |
+| 1 | 打开 `http://localhost:8501` | 暗黑风风控台，侧边栏显示「320 条话术 / 10 类」 |
+| 2 | 标签页 1 上传 `test_samples/face_sample_12s.mp4` | rPPG 心率曲线 + 物理破防事件 + 综合风险分（约 5–15 秒） |
+| 3 | 标签页 2 点「一键演示」 | 多轮蜜罐周旋、意图识别、实时提取银行卡/链接/手机号，右侧 MCP 调用追踪 |
+| 4 | 标签页 2 底部「沉淀新套路」 | 写入一条新条目，条数 320 → 321，可导出 JSON |
+| 5 | 标签页 3 生成报告 | 六章节司法级 PDF，含 SHA-256 证据指纹 |
+| 6 | 打开 `http://localhost:8000/docs` | FastAPI Swagger，四个接口可直接 Try it out |
+
+> 第 2 步第一次会慢一点（要下载约 11MB 的 MediaPipe 模型），之后都是秒级。
+
+---
+
 ## 🔄 RAG 自进化闭环
 
 | 环节 | 实现 |
@@ -295,11 +312,13 @@ kubectl get hpa poxiang-api -w
 | :--- | :--- |
 | 副本 | 常态 **2**，CPU 利用率 > **70%** 扩容，上限 **6** |
 | 探针 | `startupProbe` / `readinessProbe` / `livenessProbe` 均打 `/health` |
-| 资源 | requests `250m / 512Mi`，limits `1000m / 2Gi` |
+| 资源 | requests `250m / 512Mi`，limits `2000m / 2Gi`（视频鉴伪是纯 CPU 密集型：1 核约 40s，2 核约 5s） |
 | 镜像 | `ghcr.io/donk380/poxiang-antifraud:5.0.0`（CI 目前只做构建验证，推送步骤已在工作流中预留） |
 
 > 即使没创建 Secret，Pod 也能正常启动（`optional: true`），自动降级为演示模式，不会 CrashLoopBackOff。
 > 构建上下文由 `.dockerignore` 瘦身，`.env` / 测试视频 / 模型文件不会进入镜像层。
+>
+> **验证边界（如实说明）**：`k8s/` 三份清单的字段与 API 版本已通过 YAML 解析与人工核对，**尚未在真实 K8s 集群 apply 过**（HPA 需要 metrics-server，本项目未做集群联调）。本地实际运行的是 `docker compose`，即单机容器编排；K8s 部分定位为「可直接部署的生产清单」。
 
 ---
 
@@ -340,6 +359,35 @@ kubectl get hpa poxiang-api -w
 - **密钥零硬编码**：所有大模型 API Key 与告警 Webhook 均通过运行时侧边栏输入、`st.secrets` 或本地 `.env` 注入，源码中零敏感信息。
 - **数据隐私隔离**：`.gitignore` 严格拦截本地测试视频（`*.mp4`）、生成的举证报告（`*.pdf`）及本地向量库缓存（`chroma_db/`）。
 - **跨平台云端适配**：针对 Linux 云端容器环境，通过 `opencv-python-headless`、`packages.txt` 以及 `pysqlite3-binary` 运行时动态替换，解决无头环境与 ChromaDB SQLite 版本冲突问题。
+
+---
+
+## ❓ 常见问题（部署排错）
+
+**Q1：`docker compose up` 报 `Cannot connect to the Docker daemon`**
+Docker Desktop 没启动。它是手动启动的，开机不会自动运行——先打开它，等托盘鲸鱼图标变绿、显示 Engine running。
+
+**Q2：`Bind for 0.0.0.0:8000 failed: port is already allocated`**
+端口被占了。先看是谁：
+
+```bash
+netstat -ano | findstr :8000     # Windows
+lsof -i :8000                    # macOS / Linux
+```
+
+要么停掉那个进程，要么改 `docker-compose.yml` 里的端口映射（如 `"18000:8000"`），访问地址随之变成 `localhost:18000`。
+
+**Q3：第一次上传视频等了很久**
+MediaPipe 需要两个 `.task` 模型（约 11MB），首次请求会下载到命名卷 `poxiang-models` 里，网络好时几秒，慢时可能超过 1 分钟。**之后不会重复下载**，即使 `docker compose down` 再重建容器也保留。
+
+**Q4：页面白屏、标题显示「Streamlit」**
+页面是在容器重建期间打开的，WebSocket 没连上。按 `Ctrl + F5` 强刷，或关掉标签重开。仍不行就用无痕窗口（排除广告拦截插件拦截 `_stcore/stream`）。
+
+**Q5：`docker compose build` 卡在 `load metadata for docker.io/library/python:3.11-slim`**
+Docker 拉不到 Docker Hub。国内网络可给 Docker Desktop 配代理，或在代理软件里把 `docker.io` / `docker.com` 设为直连；确认可用后先单独执行 `docker pull python:3.11-slim`，成功再 `build`。
+
+**Q6：没有 API Key 能跑吗？**
+能。不填 Key 时自动进入演示模式：RAG 检索 + 模板化反制话术 + 模拟告警，全链路可走通，只是不会真调用大模型。
 
 ---
 

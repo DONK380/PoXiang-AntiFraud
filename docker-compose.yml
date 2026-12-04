@@ -35,7 +35,7 @@ services:
     deploy:
       resources:
         limits:
-          cpus: "1.0"               # 与 k8s deployment.yaml 的 limits 对齐
+          cpus: "2.0"               # 与 k8s deployment.yaml 的 limits 对齐；1 核会让鉴伪从 5s 掉到 40s
           memory: 2G
     logging:
       driver: json-file
