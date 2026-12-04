@@ -2085,7 +2085,7 @@ def _render_hero() -> None:
     <div class="px-sub">AIGC 换脸 · 声纹克隆　实时鉴伪与反制系统</div>
     <div class="px-pills">
       <span class="px-pill"><i class="px-dot"></i>系统在线</span>
-      <span class="px-pill">引擎 v4.0 · RAG自进化 + MCP</span>
+      <span class="px-pill">引擎 v5.0 · 云原生 API + MCP</span>
       <span class="px-pill">本地推理</span>
       <span class="px-pill magenta">证据链已就绪</span>
     </div>
