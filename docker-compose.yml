@@ -1,0 +1,86 @@
+# ============================================================
+# 破相 PoXiang · 本地/单机编排（v5.0）
+#   docker compose up --build
+#   API 文档：http://localhost:8000/docs
+#   前端界面：http://localhost:8501
+# ============================================================
+name: poxiang
+
+services:
+  # ---- FastAPI 微服务：鉴伪 / 蜜罐 / 知识库 ----
+  poxiang-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: poxiang-antifraud:5.0.0
+    container_name: poxiang-api
+    command: ["uvicorn", "api.server:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1"]
+    ports:
+      - "8000:8000"
+    environment:
+      # 全部留空即为演示模式（RAG 模板 + 模拟告警），不会因缺 Key 报错
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_BASE_URL: ${OPENAI_BASE_URL:-}
+      OPENAI_MODEL: ${OPENAI_MODEL:-gpt-4o-mini}
+      ALERT_WEBHOOK_URL: ${ALERT_WEBHOOK_URL:-}
+      POXIANG_CORS_ORIGINS: ${POXIANG_CORS_ORIGINS:-*}
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - |
+          import sys, urllib.request
+          try:
+              sys.exit(0 if urllib.request.urlopen("http://127.0.0.1:8000/health", timeout=4).status == 200 else 1)
+          except Exception:
+              sys.exit(1)
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 40s
+    restart: unless-stopped
+
+  # ---- Streamlit 前端：复用同一镜像，仅换启动命令 ----
+  poxiang-web:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: poxiang-antifraud:5.0.0
+    container_name: poxiang-web
+    command:
+      - streamlit
+      - run
+      - app.py
+      - --server.port=8501
+      - --server.address=0.0.0.0
+      - --server.headless=true
+      - --browser.gatherUsageStats=false
+    ports:
+      - "8501:8501"
+    environment:
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_BASE_URL: ${OPENAI_BASE_URL:-}
+      OPENAI_MODEL: ${OPENAI_MODEL:-gpt-4o-mini}
+      ALERT_WEBHOOK_URL: ${ALERT_WEBHOOK_URL:-}
+      # 前端如需调用后端，走 compose 内网服务名
+      POXIANG_API_BASE: http://poxiang-api:8000
+    depends_on:
+      poxiang-api:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - |
+          import sys, urllib.request
+          try:
+              sys.exit(0 if urllib.request.urlopen("http://127.0.0.1:8501/_stcore/health", timeout=4).status == 200 else 1)
+          except Exception:
+              sys.exit(1)
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    restart: unless-stopped

@@ -15,7 +15,7 @@
 
 </div>
 
-> **当前进度：v4.0 终极版** — 320 条结构化反诈知识库 + RAG 自进化飞轮 + GitHub Actions 自动校验；rPPG / MediaPipe / LangGraph / FastMCP 全链路真实可用，无 Key 自动降级。
+> **当前进度：v5.0 云原生版** — 在 v4.0 全链路能力之上，新增 FastAPI 微服务层、Docker 镜像、K8s（Deployment / Service / HPA）与 CI 镜像构建验证；Streamlit Cloud 公网部署保持不变。
 
 ---
 
@@ -136,6 +136,8 @@ flowchart LR
 | **生物信号与视觉** | `OpenCV (headless)`、`NumPy`、`SciPy`、`MediaPipe` | 轻量化 CPU 即可实时运行，无需昂贵 GPU；`headless` 版本完美适配 Linux 云端部署 |
 | **RAG 与 Agent 编排** | `LangGraph`、`ChromaDB`、`OpenAI SDK` | 状态机精准控制蜜罐周旋流转，避免大模型失控；兼容 DeepSeek/硅基流动等主流接口 |
 | **外部工具协议** | `FastMCP`、`Requests`、`ReportLab / FPDF2` | 基于标准 MCP 协议实现 AI 能力与外部通知/文件系统的彻底解耦，易于扩展 |
+| **微服务接口层** | `FastAPI`、`Uvicorn`、`Pydantic` | 自动生成 OpenAPI/Swagger；Pydantic 做入参校验；CPU 密集任务走线程池不阻塞事件循环 |
+| **云原生基础设施** | `Docker`、`docker compose`、`Kubernetes (HPA)` | 单镜像双角色部署；探针 + 资源配额 + 2–6 副本弹性伸缩，应对视频鉴伪算力洪峰 |
 
 ---
 
@@ -144,6 +146,15 @@ flowchart LR
 ```text
 PoXiang-AntiFraud/
 ├── app.py                      # Streamlit 主入口（3 大标签页 + MCP 实时追踪面板）
+├── api/
+│   └── server.py               # FastAPI 微服务（鉴伪 / 蜜罐 / 知识库 + Swagger）
+├── Dockerfile                  # 生产镜像（python:3.11-slim + MediaPipe 图形依赖）
+├── docker-compose.yml          # 单机编排：poxiang-api(8000) + poxiang-web(8501)
+├── .dockerignore               # 构建上下文瘦身（排除密钥 / 视频 / 缓存）
+├── k8s/
+│   ├── deployment.yaml         # 2 副本、资源配额、/health 探针、Secret 注入
+│   ├── service.yaml            # ClusterIP + 可选 NodePort
+│   └── hpa.yaml                # HPA：2–6 副本，CPU 70% 触发扩容
 ├── requirements.txt            # Python 依赖清单（含 Linux 云端 SQLite 兼容补丁）
 ├── packages.txt                # Streamlit Cloud 系统级依赖（libgl1 / libegl1 等）
 ├── LICENSE                     # MIT 开源协议
@@ -158,9 +169,10 @@ PoXiang-AntiFraud/
 │   └── validate_kb.py          # CI 校验：字段 / 规模 / 去重
 ├── .github/
 │   └── workflows/
-│       └── ci_and_evolve.yml   # push + 每周定时校验与回归
+│       └── ci_and_evolve.yml   # 校验 + 回归 + Docker 镜像构建
 ├── tests/
-│   └── test_app.py             # 35 个 pytest 用例（AppTest 交互 + 纯函数）
+│   ├── test_app.py             # Streamlit 交互与核心逻辑用例
+│   └── test_api.py             # FastAPI 接口用例（TestClient）
 └── modules/                    # 核心业务分层模块
     ├── vision/
     │   ├── rppg.py             # rPPG 绿色通道提取与 FFT 频谱分析
@@ -219,6 +231,75 @@ streamlit run app.py
 
 ---
 
+## ☁️ 云原生部署指南（Docker & Kubernetes）
+
+v5.0 把核心能力拆成独立 REST API：Streamlit 前端与 FastAPI 后端**共用同一镜像、不同启动命令**，既不影响现有 Streamlit Cloud 公网部署，也能在容器 / K8s 中水平伸缩。
+
+### 1. 一键本地编排
+
+```bash
+docker compose up --build
+```
+
+| 服务 | 端口 | 说明 |
+| :--- | ---: | :--- |
+| `poxiang-api` | 8000 | FastAPI + Swagger，健康检查 `GET /health` |
+| `poxiang-web` | 8501 | Streamlit 前端，`depends_on: service_healthy` 等 API 就绪后再启动 |
+
+启动后可直接访问：
+
+- Swagger 交互文档：<http://localhost:8000/docs>
+- 健康检查：<http://localhost:8000/health>
+- 前端界面：<http://localhost:8501>
+
+### 2. API 一览
+
+| 方法 | 路径 | 用途 |
+| :--- | :--- | :--- |
+| `GET` | `/health` | 引擎版本、ChromaDB 条数、模块可用性（K8s 探针） |
+| `POST` | `/api/v1/detect/video` | 上传视频 → rPPG + MediaPipe 结构化报告 |
+| `POST` | `/api/v1/honeypot/chat` | 诈骗话术 → 反制回复 + 涉诈情报 |
+| `POST` | `/api/v1/kb/evolve` | 新套路实时沉淀进知识库 |
+
+```bash
+# 蜜罐对话
+curl -X POST http://localhost:8000/api/v1/honeypot/chat \
+  -H "Content-Type: application/json" \
+  -d '{"utterance":"我是经侦支队的，把钱转到安全账户 6222 0202 0011 8899 356"}'
+
+# 视频鉴伪
+curl -X POST http://localhost:8000/api/v1/detect/video \
+  -F "file=@test_samples/face_sample_12s.mp4"
+```
+
+### 3. Kubernetes 部署
+
+```bash
+# 1) 注入密钥（不写进 YAML、不入库）
+kubectl create secret generic poxiang-secrets \
+  --from-literal=OPENAI_API_KEY='sk-...' \
+  --from-literal=ALERT_WEBHOOK_URL='https://open.feishu.cn/...'
+
+# 2) 应用全部清单（Deployment + Service + HPA）
+kubectl apply -f k8s/
+
+# 3) 观察发布与弹性伸缩
+kubectl rollout status deploy/poxiang-api
+kubectl get hpa poxiang-api -w
+```
+
+| 项 | 配置 |
+| :--- | :--- |
+| 副本 | 常态 **2**，CPU 利用率 > **70%** 扩容，上限 **6** |
+| 探针 | `startupProbe` / `readinessProbe` / `livenessProbe` 均打 `/health` |
+| 资源 | requests `250m / 512Mi`，limits `1000m / 2Gi` |
+| 镜像 | `ghcr.io/donk380/poxiang-antifraud:5.0.0`（CI 目前只做构建验证，推送步骤已在工作流中预留） |
+
+> 即使没创建 Secret，Pod 也能正常启动（`optional: true`），自动降级为演示模式，不会 CrashLoopBackOff。
+> 构建上下文由 `.dockerignore` 瘦身，`.env` / 测试视频 / 模型文件不会进入镜像层。
+
+---
+
 ## 📊 实测性能与准确率评测
 
 ### 1. 性能基线（本机 CPU：Windows / Python 3.13 / 无 GPU）
@@ -230,7 +311,9 @@ streamlit run app.py
 | 威胁情报校验 | 单次 MCP `tools/call` | **23 ms** | 真 MCP 内存传输 |
 | 司法级 PDF 生成 | 六章节 / 2 页 | **31–46 ms** | reportlab + SHA-256，约 6.6 KB |
 | 知识库冷启动 | 320 条灌入 Chroma 内存 | **1.7 s** | JSON 解析 + 哈希向量化 |
-| 全量测试 | 35 个用例 | **16.2 s** | `pytest tests -q` |
+| FastAPI 视频鉴伪 | 12 s 视频，HTTP 全链路 | **7.1 s** | 含上传落盘 + rPPG + 物理破防 |
+| FastAPI 蜜罐对话 | 单轮，RAG 模板兜底 | **0.2 s** | 意图识别 + 检索 + 情报提取 |
+| 全量测试 | **50** 个用例 | **20.8 s** | `pytest tests -q`（含 10 条 API 用例） |
 | 冷启动内存 | 应用启动后常驻 | 待测 | 建议用 `memory_profiler` 补测 |
 
 > 长视频策略：超过 15 秒自动截取前 15 秒；rPPG 保持原帧率，MediaPipe 按 12 FPS 抽帧。
@@ -263,6 +346,7 @@ streamlit run app.py
 - [x] **v2.0**：接入真实 OpenCV + SciPy rPPG 频谱分析与 MediaPipe 物理破防检测
 - [x] **v3.0**：接入 ChromaDB RAG 知识库、LangGraph 蜜罐状态机与 FastMCP 外部工具链
 - [x] **v4.0**：320 条结构化反诈库、RAG 自进化飞轮、CI 自动校验、开源文档与效果截图
+- [x] **v5.0**：FastAPI 微服务层（Swagger）、Docker 多服务编排、K8s Deployment/Service/HPA（2–6 副本）、CI 镜像构建验证
 
 ---
 

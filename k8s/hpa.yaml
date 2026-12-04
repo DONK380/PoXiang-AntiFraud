@@ -1,0 +1,49 @@
+# ============================================================
+# 破相 PoXiang · HorizontalPodAutoscaler（v5.0）
+# 视频鉴伪是 CPU 密集型（OpenCV + MediaPipe），按 CPU 触发扩容：
+#   常态 2 副本 → 洪峰最多 6 副本；CPU 目标利用率 70%
+#
+# 前置：集群需安装 metrics-server
+#   kubectl apply -f https://github.com/kubernetes-sigs/metrics-server/releases/latest/download/components.yaml
+# ============================================================
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: poxiang-api
+  labels:
+    app.kubernetes.io/name: poxiang-api
+    app.kubernetes.io/part-of: poxiang
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: poxiang-api
+  minReplicas: 2
+  maxReplicas: 6
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+  behavior:
+    # 算力洪峰来得快：30 秒内最多扩 2 个 Pod，避免瞬间打满节点
+    scaleUp:
+      stabilizationWindowSeconds: 30
+      policies:
+        - type: Percent
+          value: 100
+          periodSeconds: 30
+        - type: Pods
+          value: 2
+          periodSeconds: 30
+      selectPolicy: Min
+    # 缩容保守：5 分钟窗口，避免视频任务结束后立刻杀掉刚预热好的实例
+    scaleDown:
+      stabilizationWindowSeconds: 300
+      policies:
+        - type: Pods
+          value: 1
+          periodSeconds: 60
+      selectPolicy: Min

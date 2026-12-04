@@ -1,0 +1,435 @@
+"""破相 PoXiang · FastAPI 微服务接口层（v5.0）。
+
+把核心能力以标准 RESTful API 暴露，供容器 / K8s / 第三方系统调用：
+
+- ``GET  /health``                  健康检查（K8s liveness / readiness 探针）
+- ``POST /api/v1/detect/video``     视频鉴伪（rPPG + MediaPipe 流水线）
+- ``POST /api/v1/honeypot/chat``    蜜罐对话（LangGraph + ChromaDB）
+- ``POST /api/v1/kb/evolve``        RAG 自进化沉淀
+- ``GET  /docs``                    Swagger / OpenAPI 文档（FastAPI 自带）
+
+设计约束：
+1. **不导入 streamlit / app.py**，避免 Web 前端依赖拖进 API 容器；
+2. 所有 CPU 密集调用（OpenCV / MediaPipe / LangGraph）走线程池，不阻塞事件循环；
+3. 业务失败返回中文 detail，不把 traceback 抛给调用方。
+
+本地启动：
+    uvicorn api.server:app --reload --port 8000
+"""
+
+from __future__ import annotations
+
+import os
+import tempfile
+import time
+import uuid
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi.concurrency import run_in_threadpool
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field
+
+from modules.agent import honeypot_graph, rag_store
+from modules.vision import mediapipe_check as physical_module
+from modules.vision import rppg as rppg_module
+
+ENGINE_VERSION = "5.0.0"
+ENGINE_LABEL = "PoXiang v5.0 · rPPG + MediaPipe + LangGraph + FastMCP"
+STARTED_AT = time.time()
+
+ALLOWED_SUFFIXES = {".mp4", ".mov", ".avi", ".mkv", ".webm"}
+MAX_UPLOAD_BYTES = 500 * 1024 * 1024  # 与 Streamlit 侧 maxUploadSize 保持一致
+
+app = FastAPI(
+    title="破相 PoXiang · 反诈鉴伪微服务",
+    description=(
+        "AIGC 反诈鉴伪与智能体反制的标准 API。\n\n"
+        "- **生物活体**：rPPG 绿通道 + FFT 频谱，输出心率 / 信噪比 / 信号质量\n"
+        "- **物理破防**：MediaPipe FaceMesh 检测侧脸、遮挡与关键点跳变\n"
+        "- **蜜罐反制**：LangGraph 状态机 + ChromaDB 320+ 条反诈话术\n"
+        "- **自进化**：新套路实时沉淀进内存知识库\n\n"
+        "交互式文档见 `/docs`，OpenAPI 描述见 `/openapi.json`。"
+    ),
+    version=ENGINE_VERSION,
+    contact={"name": "DONK380", "url": "https://github.com/DONK380/PoXiang-AntiFraud"},
+    license_info={"name": "MIT"},
+)
+
+# 公开演示场景放开跨域；生产环境请收敛为具体域名
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=os.getenv("POXIANG_CORS_ORIGINS", "*").split(","),
+    allow_credentials=False,
+    allow_methods=["GET", "POST"],
+    allow_headers=["*"],
+)
+
+
+# ---------------------------------------------------------------------------
+# 数据模型
+# ---------------------------------------------------------------------------
+
+
+class KbStats(BaseModel):
+    backend: str = Field(description="检索后端：chromadb / fallback")
+    documents: int = Field(description="知识库条目数")
+    categories: int = Field(description="分类数")
+    source: str = Field(default="", description="语料来源，如 json:antifraud_kb.json")
+
+
+class HealthResponse(BaseModel):
+    status: str = Field(description="ok / degraded")
+    engine: str
+    version: str
+    uptime_seconds: float
+    kb: KbStats
+    modules: Dict[str, bool] = Field(description="rppg / mediapipe / langgraph / mcp 可用性")
+
+
+class LivenessReport(BaseModel):
+    bpm: float
+    snr_db: float
+    duration: float
+    frames: int
+    face_ratio: float
+    quality: float
+    roi: str
+    truncated: bool = False
+
+
+class PhysicalEventModel(BaseModel):
+    t: float
+    kind: str
+    detail: str
+    severity: str = "中"
+
+
+class PhysicalReport(BaseModel):
+    risk_score: float
+    verdict: str
+    events: List[PhysicalEventModel] = Field(default_factory=list)
+    frames: int = 0
+    face_ratio: float = 0.0
+    error: Optional[str] = Field(default=None, description="物理检测失败时的原因")
+
+
+class DetectResponse(BaseModel):
+    request_id: str
+    engine: str
+    elapsed_ms: int
+    risk_score: float
+    verdict: str
+    liveness: LivenessReport
+    physical: Optional[PhysicalReport] = None
+    warnings: List[str] = Field(default_factory=list)
+
+
+class ChatTurn(BaseModel):
+    role: str = Field(default="scam", description="scam（骗子）/ ai（替身）")
+    content: str = ""
+
+
+class ChatRequest(BaseModel):
+    utterance: str = Field(min_length=1, max_length=2000, description="骗子本轮话术")
+    history: List[ChatTurn] = Field(default_factory=list, description="历史轮次，用于延续上下文")
+    turn_index: int = Field(default=0, ge=0, description="轮次序号，用于切换人设与拖延话术")
+    api_key: Optional[str] = Field(default=None, description="可选大模型 Key；不填走 RAG 模板兜底")
+    base_url: Optional[str] = None
+    model: Optional[str] = None
+
+
+class ChatResponse(BaseModel):
+    intent: str
+    confidence: float
+    reply: str
+    persona: str
+    llm_used: bool
+    entities: Dict[str, List[str]] = Field(default_factory=dict)
+    mcp_calls: List[Dict[str, Any]] = Field(default_factory=list)
+    trace: List[Dict[str, Any]] = Field(default_factory=list)
+
+
+class KbEvolveRequest(BaseModel):
+    scene: str = Field(min_length=1, max_length=200, description="场景名称")
+    scam_script: str = Field(min_length=1, max_length=2000, description="诈骗话术原文")
+    counter_strategy: str = Field(min_length=1, max_length=2000, description="反制策略")
+    category: str = Field(default="未分类", max_length=100)
+    risk_level: str = Field(default="medium", pattern="^(high|medium|low)$")
+    keywords: List[str] = Field(default_factory=list)
+
+
+class KbEvolveResponse(BaseModel):
+    entry: Dict[str, Any]
+    kb: KbStats
+    message: str
+
+
+# ---------------------------------------------------------------------------
+# 内部工具
+# ---------------------------------------------------------------------------
+
+
+def _kb_stats() -> KbStats:
+    try:
+        stats = rag_store.get_store().stats()
+        return KbStats(
+            backend=str(stats.get("backend", "unknown")),
+            documents=int(stats.get("documents", 0)),
+            categories=int(stats.get("categories", 0)),
+            source=str(stats.get("source", "")),
+        )
+    except Exception as exc:  # 知识库异常不能拖垮健康检查
+        return KbStats(backend="unavailable: {}".format(type(exc).__name__), documents=0, categories=0)
+
+
+def _combined_risk(liveness, physical) -> tuple:
+    """综合风险 = 物理破防 70% + 信号质量缺口 30%（与 app.py 口径一致）。"""
+    signal_gap = 100.0 * (1.0 - float(liveness.quality))
+    physical_risk = float(physical.risk_score) if physical is not None else 50.0
+    risk = max(0.0, min(100.0, 0.7 * physical_risk + 0.3 * signal_gap))
+    if risk >= 60:
+        verdict = "高风险 · 高度疑似合成或物理攻击"
+    elif risk >= 30:
+        verdict = "中风险 · 存在可疑特征，建议人工复核"
+    else:
+        verdict = "低风险 · 未发现明显破防特征"
+    return round(risk, 1), verdict
+
+
+def _save_upload(upload: UploadFile) -> Path:
+    """把上传流落到临时文件；返回路径，调用方负责删除。"""
+    suffix = Path(upload.filename or "").suffix.lower()
+    if suffix not in ALLOWED_SUFFIXES:
+        raise HTTPException(
+            status_code=415,
+            detail="不支持的文件类型：{}。请上传 {}".format(
+                suffix or "未知", " / ".join(sorted(ALLOWED_SUFFIXES))
+            ),
+        )
+
+    fd, tmp_name = tempfile.mkstemp(prefix="poxiang_", suffix=suffix)
+    size = 0
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            while True:
+                chunk = upload.file.read(1024 * 1024)
+                if not chunk:
+                    break
+                size += len(chunk)
+                if size > MAX_UPLOAD_BYTES:
+                    raise HTTPException(status_code=413, detail="视频超过 500MB 上限")
+                fh.write(chunk)
+    except HTTPException:
+        Path(tmp_name).unlink(missing_ok=True)
+        raise
+    except Exception as exc:
+        Path(tmp_name).unlink(missing_ok=True)
+        raise HTTPException(status_code=400, detail="读取上传内容失败：{}".format(exc)) from exc
+    finally:
+        try:
+            upload.file.close()
+        except Exception:
+            pass
+
+    if size == 0:
+        Path(tmp_name).unlink(missing_ok=True)
+        raise HTTPException(status_code=400, detail="上传文件为空")
+    return Path(tmp_name)
+
+
+# ---------------------------------------------------------------------------
+# 路由
+# ---------------------------------------------------------------------------
+
+
+@app.get("/", include_in_schema=False)
+def root() -> Dict[str, str]:
+    return {
+        "service": "PoXiang Anti-Fraud API",
+        "version": ENGINE_VERSION,
+        "docs": "/docs",
+        "health": "/health",
+    }
+
+
+@app.get("/health", response_model=HealthResponse, tags=["运维"], summary="健康检查")
+def health() -> HealthResponse:
+    """K8s liveness / readiness 探针入口；同时供负载均衡与监控使用。"""
+    modules = {
+        "rppg": bool(getattr(rppg_module, "DEPS_AVAILABLE", False)),
+        "mediapipe": bool(getattr(physical_module, "DEPS_AVAILABLE", False)),
+        "langgraph": bool(honeypot_graph.graph_status().get("langgraph")),
+        "mcp": bool(honeypot_graph.graph_status().get("mcp_bridge")),
+    }
+    status = "ok" if modules["rppg"] else "degraded"
+    return HealthResponse(
+        status=status,
+        engine=ENGINE_LABEL,
+        version=ENGINE_VERSION,
+        uptime_seconds=round(time.time() - STARTED_AT, 1),
+        kb=_kb_stats(),
+        modules=modules,
+    )
+
+
+@app.post(
+    "/api/v1/detect/video",
+    response_model=DetectResponse,
+    tags=["鉴伪"],
+    summary="视频活体与物理破防检测",
+)
+async def detect_video(file: UploadFile = File(..., description="mp4 / mov / avi / mkv / webm，≤500MB")) -> DetectResponse:
+    """上传视频，异步执行 rPPG + MediaPipe 流水线并返回结构化报告。
+
+    - rPPG 失败（无人脸 / 视频过短 / 解码失败）返回 **422**，detail 为中文原因；
+    - 物理破防失败不阻断整体结果，原因写入 ``physical.error``；
+    - 超过 15 秒的视频自动只分析前 15 秒（``liveness.truncated=true``）。
+    """
+    request_id = uuid.uuid4().hex[:12]
+    started = time.perf_counter()
+    path = _save_upload(file)
+
+    try:
+        try:
+            rppg_result = await run_in_threadpool(
+                rppg_module.analyze_video, path, sample_fps=15, max_seconds=15.0
+            )
+        except rppg_module.RppgError as exc:
+            raise HTTPException(status_code=422, detail="rPPG 提取失败：{}".format(exc)) from exc
+        except Exception as exc:  # 未预期错误也不外泄堆栈
+            raise HTTPException(status_code=500, detail="rPPG 分析异常：{}".format(type(exc).__name__)) from exc
+
+        physical_result, physical_error = None, None
+        try:
+            physical_result = await run_in_threadpool(
+                physical_module.analyze_video, path, sample_fps=12, max_seconds=15.0
+            )
+        except physical_module.PhysicalCheckError as exc:
+            physical_error = str(exc)
+        except Exception as exc:
+            physical_error = "物理破防检测异常：{}".format(type(exc).__name__)
+
+        risk_score, verdict = _combined_risk(rppg_result, physical_result)
+        warnings = list(getattr(rppg_result, "warnings", []) or [])
+        if physical_error:
+            warnings.append("物理破防未完成：{}".format(physical_error))
+
+        physical_payload = None
+        if physical_result is not None:
+            physical_payload = PhysicalReport(
+                risk_score=round(float(physical_result.risk_score), 1),
+                verdict=physical_result.verdict,
+                events=[
+                    PhysicalEventModel(
+                        t=round(float(ev.t), 2),
+                        kind=ev.kind,
+                        detail=ev.detail,
+                        severity=getattr(ev, "severity", "中"),
+                    )
+                    for ev in physical_result.events[:50]
+                ],
+                frames=int(physical_result.frames_analyzed),
+                face_ratio=round(float(physical_result.face_ratio), 3),
+            )
+
+        return DetectResponse(
+            request_id=request_id,
+            engine=ENGINE_LABEL,
+            elapsed_ms=int((time.perf_counter() - started) * 1000),
+            risk_score=risk_score,
+            verdict=verdict,
+            liveness=LivenessReport(
+                bpm=round(float(rppg_result.bpm), 1),
+                snr_db=round(float(rppg_result.snr_db), 2),
+                duration=round(float(rppg_result.duration), 2),
+                frames=int(rppg_result.frames_analyzed),
+                face_ratio=round(float(rppg_result.face_ratio), 3),
+                quality=round(float(rppg_result.quality), 3),
+                roi=rppg_result.roi,
+                truncated=bool(rppg_result.truncated),
+            ),
+            physical=physical_payload,
+            warnings=warnings,
+        )
+    finally:
+        try:
+            path.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+
+@app.post(
+    "/api/v1/honeypot/chat",
+    response_model=ChatResponse,
+    tags=["蜜罐"],
+    summary="AI 替身反制对话",
+)
+async def honeypot_chat(payload: ChatRequest) -> ChatResponse:
+    """调用 LangGraph 状态机：识别意图 → 检索话术 → 生成反制回复 → 提取涉诈情报。"""
+    config: Dict[str, Any] = {}
+    if payload.api_key:
+        config = {
+            "api_key": payload.api_key,
+            "base_url": payload.base_url or "https://api.openai.com/v1",
+            "model": payload.model or "gpt-4o-mini",
+        }
+
+    history = [{"role": turn.role, "content": turn.content} for turn in payload.history]
+    try:
+        result = await run_in_threadpool(
+            honeypot_graph.run_turn,
+            payload.utterance,
+            history=history,
+            config=config,
+            turn_index=payload.turn_index,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail="蜜罐工作流执行失败：{}".format(type(exc).__name__)) from exc
+
+    entities = result.get("entities") or {}
+    return ChatResponse(
+        intent=str(result.get("intent", "")),
+        confidence=float(result.get("confidence", 0.0)),
+        reply=str(result.get("reply", "")),
+        persona=str(result.get("persona", "")),
+        llm_used=bool(result.get("llm_used", False)),
+        entities={
+            "cards": list(entities.get("cards", [])),
+            "links": list(entities.get("links", [])),
+            "phones": list(entities.get("phones", [])),
+        },
+        mcp_calls=list(result.get("mcp_calls", [])),
+        trace=list(result.get("trace", [])),
+    )
+
+
+@app.post(
+    "/api/v1/kb/evolve",
+    response_model=KbEvolveResponse,
+    status_code=201,
+    tags=["知识库"],
+    summary="沉淀新套路至知识库",
+)
+def kb_evolve(payload: KbEvolveRequest) -> KbEvolveResponse:
+    """把新发现的诈骗话术写入当前进程的内存知识库，立即可被检索。"""
+    try:
+        entry = rag_store.get_store().add_entry(
+            scene=payload.scene,
+            scam_script=payload.scam_script,
+            counter_strategy=payload.counter_strategy,
+            category=payload.category,
+            risk_level=payload.risk_level,
+            keywords=payload.keywords,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail="写入知识库失败：{}".format(type(exc).__name__)) from exc
+
+    return KbEvolveResponse(
+        entry=entry,
+        kb=_kb_stats(),
+        message="已写入 {}，热更新立即生效".format(entry.get("id", "")),
+    )

@@ -11,3 +11,9 @@ fastmcp>=2.0,<5
 openai>=1.30
 requests>=2.31
 pysqlite3-binary; sys_platform == 'linux'
+
+# ---- v5.0 微服务接口层（FastAPI）----
+# 仅 API 容器需要，但一并装进同一镜像，Streamlit Cloud 也能正常解析
+fastapi>=0.115
+uvicorn[standard]>=0.30
+python-multipart>=0.0.9

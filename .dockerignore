@@ -1,0 +1,57 @@
+# ============================================================
+# .dockerignore —— 只把运行必需的文件送进构建上下文
+# 目的：镜像更小 + 构建更快 + 绝不把密钥/检材带进镜像层
+# ============================================================
+
+# ---- 版本控制与 CI ----
+.git
+.gitignore
+.github
+
+# ---- 本地环境与缓存 ----
+.venv
+venv
+env
+__pycache__
+*.py[cod]
+.pytest_cache
+.mypy_cache
+.ruff_cache
+*.egg-info
+
+# ---- 密钥与本地配置（绝不入镜像）----
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+.streamlit/secrets.toml
+
+# ---- 检材、模型、生成物 ----
+test_samples/
+models/
+evidence/
+*.mp4
+*.avi
+*.mov
+*.mkv
+*.webm
+*.wav
+*.mp3
+
+# ---- 智能体过程产物与文档大图 ----
+.agent-runs
+docs/images
+*.log
+
+# ---- 测试与开发脚本 ----
+tests/
+scripts/
+docker-compose.yml
+k8s/
+
+# ---- 编辑器 / 系统 ----
+.vscode
+.idea
+.DS_Store
+Thumbs.db
