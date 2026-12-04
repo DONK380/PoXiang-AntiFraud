@@ -44,9 +44,28 @@ jobs:
           python -m pip install --upgrade pip
           pip install streamlit plotly numpy scipy reportlab opencv-python-headless \
                       chromadb langgraph fastmcp openai requests pytest \
-                      fastapi uvicorn python-multipart httpx
+                      fastapi uvicorn python-multipart httpx psutil
       - name: 运行测试
         run: python -m pytest tests -q
+
+  # ----------------------------------------------------------------
+  # v5.0：K8s 清单静态校验（kubeconform，免费开源，不连集群）
+  # ----------------------------------------------------------------
+  k8s-validate:
+    name: 校验 K8s 清单
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 kubeconform
+        run: |
+          curl -sSL https://github.com/yannh/kubeconform/releases/latest/download/kubeconform-linux-amd64.tar.gz \
+            | tar -xz kubeconform
+          sudo install -m 0755 kubeconform /usr/local/bin/kubeconform
+          kubeconform -v
+
+      - name: 校验 k8s/*.yaml（strict 模式，未知字段即报错）
+        run: kubeconform -strict -summary -kubernetes-version 1.29.0 k8s/
 
   # ----------------------------------------------------------------
   # v5.0：镜像可构建性验证（只在 push 到 main 时跑，成本可控）

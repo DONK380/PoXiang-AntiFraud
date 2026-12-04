@@ -2072,6 +2072,137 @@ def render_tab_evidence() -> None:
 
 
 # ---------------------------------------------------------------------------
+# 云原生观测台（v5.0 第 4 个标签页）
+# ---------------------------------------------------------------------------
+
+
+def _cloud_probe(url: str) -> dict:
+    """探测远程 /health；失败返回带 error 的字典，不抛异常。"""
+    import requests
+
+    started = time.perf_counter()
+    try:
+        resp = requests.get(url.rstrip("/") + "/health", timeout=2.5)
+        latency = (time.perf_counter() - started) * 1000
+        if resp.status_code != 200:
+            return {"error": "HTTP {}".format(resp.status_code), "latency_ms": latency}
+        data = resp.json()
+        data["latency_ms"] = latency
+        return data
+    except Exception as exc:
+        return {"error": "{}: {}".format(type(exc).__name__, exc), "latency_ms": (time.perf_counter() - started) * 1000}
+
+
+def _local_snapshot() -> dict:
+    """采集 Streamlit 进程自身的 CPU / 内存占用。"""
+    try:
+        import psutil
+
+        proc = psutil.Process()
+        return {
+            "cpu": round(float(proc.cpu_percent(interval=0.1)), 1),
+            "mem_mb": round(proc.memory_info().rss / (1024 * 1024), 1),
+            "threads": int(proc.num_threads()),
+        }
+    except Exception:
+        return {}
+
+
+def render_tab_cloud() -> None:
+    st.markdown("#### ☁️ 云原生观测台")
+    st.caption(
+        "上半部分是真实探针：本地进程资源 + 远程 FastAPI `/health`；下半部分是 HPA 并发扩容沙盘，"
+        "与 `k8s/hpa.yaml` 的 min 2 / max 6 / CPU 70% 保持一致。"
+    )
+
+    # ---- 1. 远程探针 ----
+    default_base = os.getenv("POXIANG_API_BASE", "http://127.0.0.1:8000")
+    probe_col, btn_col = st.columns([4, 1])
+    base_url = probe_col.text_input(
+        "FastAPI 探针地址",
+        value=st.session_state.get("cloud_probe_base", default_base),
+        key="cloud_probe_base",
+        help="容器内填 http://poxiang-api:8000；本机填 http://127.0.0.1:8000",
+    )
+    refresh = btn_col.button("刷新探针", key="cloud_probe_refresh", width="stretch")
+
+    if refresh or "cloud_probe_cache" not in st.session_state:
+        st.session_state["cloud_probe_cache"] = _cloud_probe(base_url)
+    probe = st.session_state.get("cloud_probe_cache") or {}
+
+    local = _local_snapshot() if refresh or "cloud_local_cache" not in st.session_state else st.session_state["cloud_local_cache"]
+    if refresh or "cloud_local_cache" not in st.session_state:
+        st.session_state["cloud_local_cache"] = local
+
+    if probe.get("error"):
+        st.warning("远程探针不可达：{}".format(probe["error"]))
+        c1, c2, c3, c4 = st.columns(4)
+        c1.metric("本地进程 CPU", "{} %".format(local.get("cpu", "—")))
+        c2.metric("本地进程内存", "{} MB".format(local.get("mem_mb", "—")))
+        c3.metric("远程延迟", "{:.0f} ms".format(probe.get("latency_ms", 0)))
+        c4.metric("知识库", "—")
+    else:
+        res = probe.get("resources") or {}
+        c1, c2, c3, c4 = st.columns(4)
+        c1.metric("容器 CPU", "{} %".format(res.get("cpu_percent", "—")))
+        c2.metric("容器内存", "{} MB".format(res.get("memory_mb", "—")))
+        c3.metric("探针延迟", "{:.0f} ms".format(probe.get("latency_ms", 0)))
+        c4.metric("知识库", "{} 条".format(probe.get("kb", {}).get("documents", "—")))
+
+        modules = probe.get("modules") or {}
+        st.markdown(
+            " ".join(
+                "{} {}".format("🟢" if ok else "🔴", name)
+                for name, ok in modules.items()
+            )
+        )
+        st.caption(
+            "版本 {} · 运行 {:.0f}s · 线程数 {} · 采样时刻 {}".format(
+                probe.get("version", "—"),
+                float(probe.get("uptime_seconds", 0)),
+                res.get("threads", "—"),
+                res.get("sampled_at", "—"),
+            )
+        )
+
+    st.divider()
+
+    # ---- 2. HPA 沙盘 ----
+    st.markdown("##### K8s HPA 并发扩容沙盘")
+    st.caption("拖动滑块模拟并发 QPS。沙盘按「单副本约 8 QPS 达到 70% CPU」估算副本数，夹在 [2, 6] 区间。")
+
+    qps = st.slider("模拟并发 QPS", min_value=1, max_value=50, value=6, step=1, key="cloud_qps")
+    need = -(-qps // int(8 * 0.7))  # ceil
+    replicas = max(2, min(6, need))
+    per_pod = min(160, round(qps / (replicas * 8) * 100))
+
+    m1, m2, m3 = st.columns(3)
+    m1.metric("目标副本", "{}".format(replicas))
+    m2.metric("单副本 CPU 估算", "{} %".format(per_pod))
+    m3.metric("扩展状态", "扩容中" if per_pod > 70 else "稳定")
+
+    pods = "　".join(
+        "🟦" if i < 2 else "🟪" for i in range(replicas)
+    )
+    st.markdown(
+        "<div style='font-size:26px;letter-spacing:6px;line-height:1.6'>{}</div>".format(pods),
+        unsafe_allow_html=True,
+    )
+    st.progress(min(1.0, per_pod / 100.0), text="单副本负载 {}% / 阈值 70%".format(per_pod))
+
+    st.dataframe(
+        [
+            {"HPA 字段": "minReplicas", "值": "2", "含义": "常态保底，滚动发布不断流"},
+            {"HPA 字段": "maxReplicas", "值": "6", "含义": "上限，防止打爆节点"},
+            {"HPA 字段": "targetCPUUtilization", "值": "70%", "含义": "平均 CPU 超阈值触发扩容"},
+            {"HPA 字段": "scaleDown.stabilizationWindow", "值": "300s", "含义": "缩容冷却 5 分钟，避免抖动"},
+        ],
+        hide_index=True,
+        width="stretch",
+    )
+
+
+# ---------------------------------------------------------------------------
 # 主入口
 # ---------------------------------------------------------------------------
 
@@ -2111,8 +2242,8 @@ def main() -> None:
     st.session_state["runtime_cfg"] = render_sidebar()
     _render_hero()
 
-    tab_liveness, tab_honeypot, tab_evidence = st.tabs(
-        ["活体与物理破防鉴伪", "AI 蜜罐反制周旋", "司法级举证报告"]
+    tab_liveness, tab_honeypot, tab_evidence, tab_cloud = st.tabs(
+        ["活体与物理破防鉴伪", "AI 蜜罐反制周旋", "司法级举证报告", "☁️ 云原生观测台"]
     )
 
     with tab_liveness:
@@ -2132,6 +2263,12 @@ def main() -> None:
             render_tab_evidence()
         except Exception as exc:
             st.error("举证报告模块渲染异常：{}".format(exc))
+
+    with tab_cloud:
+        try:
+            render_tab_cloud()
+        except Exception as exc:
+            st.error("云原生观测台渲染异常：{}".format(exc))
 
 
 if __name__ == "__main__":

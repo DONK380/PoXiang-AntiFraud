@@ -72,3 +72,6 @@ test_samples/
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# ---- 前端（Vue / Vite）----
+node_modules/

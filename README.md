@@ -11,42 +11,28 @@
 [![FastMCP](https://img.shields.io/badge/Protocol-FastMCP-6E40C9)](https://github.com/jlowin/fastmcp)
 [![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-**[🚀 立即在线体验](https://poxiang-antifraud.streamlit.app)** · [架构设计](#-系统架构) · [全链路流转](#-全链路数据流转) · [效果截图](#-效果截图) · [快速开始](#-快速开始本地部署) · [Docker 部署](#-docker-部署从零到一)
+**[🚀 立即在线体验](https://poxiang-antifraud.streamlit.app)** · [架构设计](#-系统架构) · [全链路流转](#-全链路数据流转) · [效果截图](#-效果截图) · [界面预览](#-界面预览) · [一条命令启动](#-一条命令启动) · [系统架构](#-系统架构) · [API 接口表](#-api-接口表)
 
 </div>
 
-> **当前进度：v5.0 云原生版** — 在 v4.0 全链路能力之上，新增 FastAPI 微服务层、Docker 镜像、K8s（Deployment / Service / HPA）与 CI 镜像构建验证；Streamlit Cloud 公网部署保持不变。
+> **当前进度：v5.0 云原生版** — 在 v4.0 全链路能力之上，新增 Vue 3 + FastAPI 单容器全栈界面、K8s（Deployment / Service / HPA）清单与 CI 静态校验；MediaPipe 模型预置进镜像，首次鉴伪从 85 秒降到约 4 秒；Streamlit Cloud 公网部署保持不变。
 
 ---
 
-## 📖 项目背景与痛点
-
-随着实时 AI 换脸（Deepfake）与拟声技术的普及，“熟人盗号 + 实时视频转账”类诈骗频发。现有方案存在三大工程痛点：
-
-1. **高压缩视频下传统算法失效**：多数鉴伪方案依赖单一 CNN 静态像素分类，在微信/QQ 等社交软件的高强度视频压缩下，像素伪影被抹平，准确率断崖式下跌。
-2. **被动检测缺乏反制闭环**：传统工具仅停留在“弹窗提示风险”阶段，无法有效收集骗子的收款账户、涉诈链接等关键证据。
-3. **工具调用高度耦合**：多数 AI 应用将外部告警、报告生成硬编码在业务逻辑中，缺乏标准化的协议解耦与可观测性。
-
-**PoXiang（破相）** 跳出单一像素鉴伪思路，构建了 **“生物活体检测 + 物理交互破防 + Agent 蜜罐周旋 + MCP 标准外部取证”** 的全链路自动化闭环。
-
----
-
-## ✨ 核心功能
-
-- **💓 隔空测心率（rPPG）生物活体鉴伪**
-  利用 OpenCV + MediaPipe 锁定人脸额头/脸颊 ROI 区域，提取皮肤绿色通道（G 通道）的微弱周期性光电容积脉搏波，通过带通滤波与 FFT 频谱分析计算真实心率（BPM）与信噪比（SNR），有效对抗视频压缩，输出“真人平滑脉搏波 vs AI 杂乱噪点”可视化对比。
-- **🛡️ 主动式物理破防核验**
-  针对实时换脸在大角度侧脸、手部遮挡面部时极易穿帮的物理特性，推送自然交互指令（如摸鼻子、侧头），后台通过 MediaPipe FaceMesh 实时捕捉关键点丢失与边缘跳变，记录穿帮时间戳。
-- **🍯 LangGraph + ChromaDB 反诈蜜罐工作流**
-  内置 ChromaDB 反诈话术向量库（RAG），由 LangGraph 编排状态机：自动识别诈骗意图 → 检索反制话术 → 启用“AI 替身”扮演糊涂人设与骗子周旋 → 正则自动提取对方银行卡号、收款码或涉诈链接。
-- **🔌 真·FastMCP 外部工具链与协议追踪**
-  独立封装标准 `FastMCP` 服务端，对外暴露外部 Webhook 实时告警（支持飞书/钉钉/企业微信机器人）、威胁情报校验、带 SHA-256 哈希指纹的司法级 PDF 取证报告生成三大工具，并在前端提供**黑客终端风格的 MCP 协议实时追踪面板**。
-
----
-
-## 📸 效果截图
+## 📸 界面预览
 
 > 截图取自本地运行实例，使用内置演示数据（不含真实受害者素材）。
+
+**Vue 3 全栈界面**（`docker compose up -d --build` 后访问 <http://localhost:8080>）：
+
+![Vue 总览](docs/images/05-vue-home.png)
+
+| 云原生观测台 | 活体鉴伪 |
+| :---: | :---: |
+| ![观测台](docs/images/06-vue-cloud.png) | ![鉴伪](docs/images/07-vue-liveness.png) |
+
+<details>
+<summary>展开查看 Streamlit 双轨界面（<code>:8501</code>）</summary>
 
 **① 活体与物理破防鉴伪** — rPPG 实测波形 vs 基准波、BPM / SNR / 综合风险、异常时间戳
 
@@ -64,39 +50,27 @@
 
 ![知识飞轮](docs/images/04-knowledge-flywheel.png)
 
-<sub>图片位于 <code>docs/images/</code>，替换为真实运行截图时保持同名即可。</sub>
+</details>
 
 ---
 
-## 🎬 三分钟演示路径
+## 🚀 一条命令启动
 
-不想读文档？按这个顺序点，三分钟看完所有能力：
+```bash
+git clone https://github.com/DONK380/PoXiang-AntiFraud.git
+cd PoXiang-AntiFraud
+docker compose up -d --build
+```
 
-| # | 操作 | 你会看到 |
+| 入口 | 地址 | 说明 |
 | :--- | :--- | :--- |
-| 1 | 打开 `http://localhost:8501` | 暗黑风风控台，侧边栏显示「320 条话术 / 10 类」 |
-| 2 | 标签页 1 上传 `test_samples/face_sample_12s.mp4` | rPPG 心率曲线 + 物理破防事件 + 综合风险分（约 5–15 秒） |
-| 3 | 标签页 2 点「一键演示」 | 多轮蜜罐周旋、意图识别、实时提取银行卡/链接/手机号，右侧 MCP 调用追踪 |
-| 4 | 标签页 2 底部「沉淀新套路」 | 写入一条新条目，条数 320 → 321，可导出 JSON |
-| 5 | 标签页 3 生成报告 | 六章节司法级 PDF，含 SHA-256 证据指纹 |
-| 6 | 打开 `http://localhost:8000/docs` | FastAPI Swagger，四个接口可直接 Try it out |
+| **Vue 全栈界面** | <http://localhost:8080> | 5 个路由页，与 API 同源，无跨域 |
+| **API 文档** | <http://localhost:8080/docs> | Swagger，四个接口可 Try it out |
+| **Streamlit 界面** | <http://localhost:8501> | 双轨并行，含完整举证报告 |
 
-> 第 2 步第一次会慢一点（要下载约 11MB 的 MediaPipe 模型），之后都是秒级。
-
----
-
-## 🔄 RAG 自进化闭环
-
-| 环节 | 实现 |
-| :--- | :--- |
-| **离线语料** | `data/antifraud_kb.json`：**320 条 / 10 类**，统一字段 `id` / `category` / `scam_script` / `risk_level` / `counter_strategy` / `keywords`，由 `scripts/build_antifraud_kb.py` 可复现生成 |
-| **在线检索** | ChromaDB 内存实例 + 字符 n-gram 哈希向量（不下载 embedding 模型、不产生 `chroma_db/`），检索结果按场景去重 |
-| **新套路沉淀** | 标签页 2「沉淀新套路」：一键从会话提炼 → 写入内存集合（热更新，下一次检索即命中）→ 导出 JSON 片段 |
-| **持续演进** | `.github/workflows/ci_and_evolve.yml`：push 与每周一定时触发，自动校验 JSON 结构与去重并执行 `pytest` |
-
-> 数据飞轮：`线上会话 → 人工确认 → 沉淀入库 → 导出合并 → CI 校验 → 下次部署生效`。
-
----
+- **模型已预置**：11MB MediaPipe 模型随镜像分发，首次鉴伪约 **4 秒**（v5.0 之前需要等 85 秒下载）。
+- 首次构建 3–8 分钟（npm + pip 依赖全量下载），之后命中缓存约 20 秒。
+- 端口被占用、Docker 未启动等排错见 [Docker 部署](#-docker-部署从零到一) 第 9 节。
 
 ## 🏗️ 系统架构
 
@@ -145,6 +119,85 @@ flowchart LR
 
 ---
 
+## 🔌 API 接口表
+
+四个接口全部同源（`8080`），无跨域配置。
+
+| 方法 | 路径 | 用途 |
+| :--- | :--- | :--- |
+| `GET` | `/health` | 引擎版本、ChromaDB 条数、模块可用性（K8s 探针） |
+| `POST` | `/api/v1/detect/video` | 上传视频 → rPPG + MediaPipe 结构化报告 |
+| `POST` | `/api/v1/honeypot/chat` | 诈骗话术 → 反制回复 + 涉诈情报 |
+| `POST` | `/api/v1/kb/evolve` | 新套路实时沉淀进知识库 |
+
+```bash
+# 蜜罐对话
+curl -X POST http://localhost:8080/api/v1/honeypot/chat \
+  -H "Content-Type: application/json" \
+  -d '{"utterance":"我是经侦支队的，把钱转到安全账户 6222 0202 0011 8899 356"}'
+
+# 视频鉴伪
+curl -X POST http://localhost:8080/api/v1/detect/video \
+  -F "file=@test_samples/face_sample_12s.mp4"
+```
+
+---
+
+## ✨ 核心功能
+
+- **💓 隔空测心率（rPPG）生物活体鉴伪**
+  利用 OpenCV + MediaPipe 锁定人脸额头/脸颊 ROI 区域，提取皮肤绿色通道（G 通道）的微弱周期性光电容积脉搏波，通过带通滤波与 FFT 频谱分析计算真实心率（BPM）与信噪比（SNR），有效对抗视频压缩，输出“真人平滑脉搏波 vs AI 杂乱噪点”可视化对比。
+- **🛡️ 主动式物理破防核验**
+  针对实时换脸在大角度侧脸、手部遮挡面部时极易穿帮的物理特性，推送自然交互指令（如摸鼻子、侧头），后台通过 MediaPipe FaceMesh 实时捕捉关键点丢失与边缘跳变，记录穿帮时间戳。
+- **🍯 LangGraph + ChromaDB 反诈蜜罐工作流**
+  内置 ChromaDB 反诈话术向量库（RAG），由 LangGraph 编排状态机：自动识别诈骗意图 → 检索反制话术 → 启用“AI 替身”扮演糊涂人设与骗子周旋 → 正则自动提取对方银行卡号、收款码或涉诈链接。
+- **🔌 真·FastMCP 外部工具链与协议追踪**
+  独立封装标准 `FastMCP` 服务端，对外暴露外部 Webhook 实时告警（支持飞书/钉钉/企业微信机器人）、威胁情报校验、带 SHA-256 哈希指纹的司法级 PDF 取证报告生成三大工具，并在前端提供**黑客终端风格的 MCP 协议实时追踪面板**。
+
+---
+
+## 📖 项目背景与痛点
+
+随着实时 AI 换脸（Deepfake）与拟声技术的普及，“熟人盗号 + 实时视频转账”类诈骗频发。现有方案存在三大工程痛点：
+
+1. **高压缩视频下传统算法失效**：多数鉴伪方案依赖单一 CNN 静态像素分类，在微信/QQ 等社交软件的高强度视频压缩下，像素伪影被抹平，准确率断崖式下跌。
+2. **被动检测缺乏反制闭环**：传统工具仅停留在“弹窗提示风险”阶段，无法有效收集骗子的收款账户、涉诈链接等关键证据。
+3. **工具调用高度耦合**：多数 AI 应用将外部告警、报告生成硬编码在业务逻辑中，缺乏标准化的协议解耦与可观测性。
+
+**PoXiang（破相）** 跳出单一像素鉴伪思路，构建了 **“生物活体检测 + 物理交互破防 + Agent 蜜罐周旋 + MCP 标准外部取证”** 的全链路自动化闭环。
+
+---
+
+## 🎬 三分钟演示路径
+
+不想读文档？按这个顺序点，三分钟看完所有能力（Vue 版，`http://localhost:8080`）：
+
+| # | 操作 | 你会看到 |
+| :--- | :--- | :--- |
+| 1 | 打开 `http://localhost:8080` | 深色总览页：定位一句话、8 个技术栈徽章、实时知识库条数 |
+| 2 | 点「活体物理鉴伪」→ 一键加载演示样本 | 风险分 / BPM / SNR / 帧数 + 物理破防事件表（模型已预置，约 4 秒） |
+| 3 | 进「AI 蜜罐」→ 点预设「冒充公检法」 | 多轮周旋、意图识别、右侧 MCP 调用链与提取到的卡号 |
+| 4 | 进「司法举证」→ 固化一条 → 校验整条链 | SHA-256 哈希链、篡改检测、一键导出 JSON |
+| 5 | 进「云原生观测台」→ 拖 QPS 滑块 | 真实 CPU / 内存 / 探针延迟 + 2→6 副本扩缩容动画 |
+| 6 | 打开 `http://localhost:8080/docs` | Swagger，四个接口可直接 Try it out |
+
+> Streamlit 版（`:8501`）保留完整业务流，额外提供六章节 PDF 举证报告；模型同样已预置，首次鉴伪约 4 秒。
+
+---
+
+## 🔄 RAG 自进化闭环
+
+| 环节 | 实现 |
+| :--- | :--- |
+| **离线语料** | `data/antifraud_kb.json`：**320 条 / 10 类**，统一字段 `id` / `category` / `scam_script` / `risk_level` / `counter_strategy` / `keywords`，由 `scripts/build_antifraud_kb.py` 可复现生成 |
+| **在线检索** | ChromaDB 内存实例 + 字符 n-gram 哈希向量（不下载 embedding 模型、不产生 `chroma_db/`），检索结果按场景去重 |
+| **新套路沉淀** | 标签页 2「沉淀新套路」：一键从会话提炼 → 写入内存集合（热更新，下一次检索即命中）→ 导出 JSON 片段 |
+| **持续演进** | `.github/workflows/ci_and_evolve.yml`：push 与每周一定时触发，自动校验 JSON 结构与去重并执行 `pytest` |
+
+> 数据飞轮：`线上会话 → 人工确认 → 沉淀入库 → 导出合并 → CI 校验 → 下次部署生效`。
+
+---
+
 ## 🛠️ 技术栈与选型说明
 
 | 模块分层 | 核心技术 / 依赖库 | 选型理由 |
@@ -162,11 +215,15 @@ flowchart LR
 
 ```text
 PoXiang-AntiFraud/
-├── app.py                      # Streamlit 主入口（3 大标签页 + MCP 实时追踪面板）
+├── app.py                      # Streamlit 主入口（4 大标签页，含云原生观测台）
 ├── api/
-│   └── server.py               # FastAPI 微服务（鉴伪 / 蜜罐 / 知识库 + Swagger）
-├── Dockerfile                  # 生产镜像（python:3.11-slim + MediaPipe 图形依赖）
-├── docker-compose.yml          # 单机编排：poxiang-api(8000) + poxiang-web(8501)
+│   └── server.py               # FastAPI 微服务（鉴伪 / 蜜罐 / 知识库 + SPA 托管）
+├── frontend/                   # Vue 3 + Vite 前端（5 个路由页）
+│   ├── src/views/              # 总览 / 活体鉴伪 / 蜜罐 / 举证 / 观测台
+│   ├── package.json            # 依赖与构建脚本
+│   └── dist/                   # 构建产物（gitignore，镜像内由 node 阶段生成）
+├── Dockerfile                  # 两阶段镜像：node 构建前端 → python 运行 + 模型预置
+├── docker-compose.yml          # 单机编排：poxiang-api(8080→7860) + poxiang-web(8501)
 ├── .dockerignore               # 构建上下文瘦身（排除密钥 / 视频 / 缓存）
 ├── k8s/
 │   ├── deployment.yaml         # 2 副本、资源配额、/health 探针、Secret 注入
@@ -183,10 +240,11 @@ PoXiang-AntiFraud/
 │   └── antifraud_kb.json       # 320 条反诈语料（10 大类，统一结构）
 ├── scripts/
 │   ├── build_antifraud_kb.py   # 语料批量生成（80 场景 × 4 渠道）
+│   ├── prefetch_models.py      # 构建期预下载 11MB MediaPipe 模型
 │   └── validate_kb.py          # CI 校验：字段 / 规模 / 去重
 ├── .github/
 │   └── workflows/
-│       └── ci_and_evolve.yml   # 校验 + 回归 + Docker 镜像构建
+│       └── ci_and_evolve.yml   # 校验 + 回归 + K8s 静态校验 + 镜像构建
 ├── tests/
 │   ├── test_app.py             # Streamlit 交互与核心逻辑用例
 │   └── test_api.py             # FastAPI 接口用例（TestClient）
@@ -267,9 +325,10 @@ docker compose up -d --build
 
 | 访问地址 | 内容 | 说明 |
 | :--- | :--- | :--- |
-| <http://localhost:8501> | Streamlit 主界面 | 三个标签页：鉴伪 / 蜜罐 / 举证报告 |
-| <http://localhost:8000/docs> | FastAPI Swagger | 四个接口可直接 Try it out |
-| <http://localhost:8000/health> | 健康检查 | 返回版本、知识库条数、模块状态 |
+| <http://localhost:8080> | Vue 全栈界面 | 总览 / 活体鉴伪 / 蜜罐 / 举证 / 观测台 |
+| <http://localhost:8080/docs> | FastAPI Swagger | 四个接口可直接 Try it out |
+| <http://localhost:8080/health> | 健康检查 | 版本、CPU / 内存、知识库条数、模块状态 |
+| <http://localhost:8501> | Streamlit 界面 | 双轨并行，含完整举证报告 |
 
 **耗时预期**：首次构建 3–8 分钟（要下载约 1.5GB 的 Python 依赖），之后每次启动 20 秒左右。
 
@@ -362,9 +421,9 @@ docker compose ps
 ```
 
 ```
-NAME          STATUS                    PORTS
-poxiang-api   Up 25 seconds (healthy)   0.0.0.0:8000->8000/tcp
-poxiang-web   Up 15 seconds (healthy)   0.0.0.0:8501->8501/tcp
+NAME            STATUS                    PORTS
+poxiang-api-1   Up 25 seconds (healthy)   0.0.0.0:8080->7860/tcp
+poxiang-web-1   Up 15 seconds (healthy)   0.0.0.0:8501->8501/tcp
 ```
 
 两行都要是 `Up ... (healthy)`：
@@ -375,7 +434,7 @@ poxiang-web   Up 15 seconds (healthy)   0.0.0.0:8501->8501/tcp
 **第二步：看接口**
 
 ```bash
-curl http://localhost:8000/health
+curl http://localhost:8080/health
 ```
 
 期望的关键字段：
@@ -472,42 +531,24 @@ kubectl get hpa poxiang-api -w
 
 ---
 
-### 8. API 一览
+### 8. API 接口
 
-| 方法 | 路径 | 用途 |
-| :--- | :--- | :--- |
-| `GET` | `/health` | 引擎版本、ChromaDB 条数、模块可用性（K8s 探针） |
-| `POST` | `/api/v1/detect/video` | 上传视频 → rPPG + MediaPipe 结构化报告 |
-| `POST` | `/api/v1/honeypot/chat` | 诈骗话术 → 反制回复 + 涉诈情报 |
-| `POST` | `/api/v1/kb/evolve` | 新套路实时沉淀进知识库 |
-
-```bash
-# 蜜罐对话
-curl -X POST http://localhost:8000/api/v1/honeypot/chat \
-  -H "Content-Type: application/json" \
-  -d '{"utterance":"我是经侦支队的，把钱转到安全账户 6222 0202 0011 8899 356"}'
-
-# 视频鉴伪
-curl -X POST http://localhost:8000/api/v1/detect/video \
-  -F "file=@test_samples/face_sample_12s.mp4"
-```
-
----
+接口清单与 curl 示例已上提为独立章节，见 [API 接口表](#-api-接口表)。
 
 ### 9. 常见问题（部署排错）
 
 #### Q1：`Cannot connect to the Docker daemon`
 Docker Desktop 没启动。它是手动启动的，**开机不会自动运行**——先打开它，等托盘鲸鱼图标变绿、界面显示 Engine running。
 
-#### Q2：`Bind for 0.0.0.0:8000 failed: port is already allocated`
+#### Q2：`Bind for 0.0.0.0:8080 failed: port is already allocated`
 端口被占用。先查是谁：
 
 ```bash
-netstat -ano | findstr :8000     # Windows
-lsof -i :8000                    # macOS / Linux
+netstat -ano | findstr :8080     # Windows
+lsof -i :8080                    # macOS / Linux
 ```
 
-要么停掉占用进程，要么改 `docker-compose.yml` 里的端口映射（例如 `"18000:8000"`），访问地址相应变成 `localhost:18000`。
+要么停掉占用进程，要么改 `docker-compose.yml` 里的端口映射（例如 `"18080:7860"`），访问地址相应变成 `localhost:18080`。
 
 #### Q3：第一次上传视频等了很久
 MediaPipe 需要两个 `.task` 模型（约 11MB），首次请求下载到命名卷 `poxiang-models`，网络好时几秒，慢时可能超过 1 分钟。**之后不会重复下载**，`docker compose down` 再重建容器也保留。
@@ -581,6 +622,27 @@ docker pull python:3.11-slim
 - [x] **v5.0**：FastAPI 微服务层（Swagger）、Docker 多服务编排、K8s Deployment/Service/HPA（2–6 副本）、CI 镜像构建验证
 
 ---
+
+## 🧭 已知局限与演进方向
+
+**已知局限（如实说明，不粉饰）**
+
+| 项 | 现状 | 影响 |
+| :--- | :--- | :--- |
+| 检索后端 | 进程内嵌入式 ChromaDB，重启回到 320 条基线 | 多副本之间不共享新增条目，属于单机边界 |
+| K8s | 清单通过 `kubeconform -strict` 静态校验，**未在真实集群 apply** | HPA 未经真实压测，属「生产清单就绪」而非「已验证」 |
+| 并发 | uvicorn 单 worker + CPU 密集推理 | 2 核下单容器约 3–5 路并发鉴伪即打满 |
+| 鉴权 | API 无鉴权 | 公网部署需自行加网关 / Basic Auth |
+| 镜像体积 | 11MB 模型打进镜像 | 用 +11MB 换掉 80 秒冷启动，本地开发可接受 |
+
+**演进方向**
+
+| 方向 | 具体动作 |
+| :--- | :--- |
+| 检索层外置 | Chroma Server / pgvector，多副本共享向量库，支持条目持久化 |
+| 真集群验证 | 托管 K8s 跑通 HPA + PDB + Ingress，补一轮压测数据 |
+| 推理加速 | ONNX / LiteRT 导出，CPU 单帧耗时目标降 40% |
+| 前端增强 | 批量检测队列、报告在线预览、多语言 |
 
 ## 📄 开源协议与免责声明
 

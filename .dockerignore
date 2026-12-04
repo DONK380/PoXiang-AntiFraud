@@ -11,6 +11,8 @@
 # ---- 本地环境与缓存 ----
 .venv
 venv
+frontend/node_modules
+frontend/dist
 env
 __pycache__
 *.py[cod]
@@ -47,6 +49,7 @@ docs/images
 # ---- 测试与开发脚本 ----
 tests/
 scripts/
+!scripts/prefetch_models.py
 docker-compose.yml
 k8s/
 

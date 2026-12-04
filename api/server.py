@@ -26,9 +26,12 @@ import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from fastapi import FastAPI, File, HTTPException, UploadFile
+import psutil
+from fastapi import FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from modules.agent import honeypot_graph, rag_store
@@ -38,6 +41,11 @@ from modules.vision import rppg as rppg_module
 ENGINE_VERSION = "5.0.0"
 ENGINE_LABEL = "PoXiang v5.0 · rPPG + MediaPipe + LangGraph + FastMCP"
 STARTED_AT = time.time()
+
+# Vue 构建产物（多阶段镜像中由 node 阶段产出）；不存在时退化为纯 API 服务
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+FRONTEND_DIST = PROJECT_ROOT / "frontend" / "dist"
+SAMPLES_DIR = PROJECT_ROOT / "test_samples"
 
 ALLOWED_SUFFIXES = {".mp4", ".mov", ".avi", ".mkv", ".webm"}
 MAX_UPLOAD_BYTES = 500 * 1024 * 1024  # 与 Streamlit 侧 maxUploadSize 保持一致
@@ -62,9 +70,31 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=os.getenv("POXIANG_CORS_ORIGINS", "*").split(","),
     allow_credentials=False,
-    allow_methods=["GET", "POST"],
+    allow_methods=["GET", "POST", "OPTIONS"],
     allow_headers=["*"],
+    expose_headers=["X-Process-Time"],
 )
+
+
+@app.middleware("http")
+async def add_process_time_header(request: Request, call_next):
+    """给每个响应注入处理耗时，前端观测台与压测脚本可直接读取。"""
+    started = time.perf_counter()
+    response = await call_next(request)
+    response.headers["X-Process-Time"] = "{:.4f}".format(time.perf_counter() - started)
+    return response
+
+
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(request: Request, exc: Exception):
+    """兜底异常：不把堆栈抛给调用方，返回统一结构。"""
+    return JSONResponse(
+        status_code=500,
+        content={
+            "detail": "服务内部错误：{}".format(type(exc).__name__),
+            "path": request.url.path,
+        },
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -86,6 +116,9 @@ class HealthResponse(BaseModel):
     uptime_seconds: float
     kb: KbStats
     modules: Dict[str, bool] = Field(description="rppg / mediapipe / langgraph / mcp 可用性")
+    resources: Dict[str, Any] = Field(
+        default_factory=dict, description="容器实时资源：cpu_percent / memory_mb / threads"
+    )
 
 
 class LivenessReport(BaseModel):
@@ -184,6 +217,42 @@ def _kb_stats() -> KbStats:
         return KbStats(backend="unavailable: {}".format(type(exc).__name__), documents=0, categories=0)
 
 
+_CPU_CURSOR = {"times": None, "at": None}
+
+
+def _process_snapshot() -> Dict[str, Any]:
+    """采集当前进程（即容器内主进程）的实时资源占用。
+
+    CPU 采用「距上次采样」的增量口径：psutil 首次调用必为 0，
+    而探针通常每 10–30 秒调一次，增量正好反映这段时间的真实负载。
+    """
+    try:
+        proc = psutil.Process()
+        now = time.time()
+        times = proc.cpu_times()
+        mem_mb = proc.memory_info().rss / (1024 * 1024)
+        mem_pct = proc.memory_percent()
+        threads = proc.num_threads()
+
+        cpu = 0.0
+        prev_times, prev_at = _CPU_CURSOR["times"], _CPU_CURSOR["at"]
+        if prev_times is not None and prev_at is not None:
+            elapsed = max(now - prev_at, 1e-3)
+            used = (times.user - prev_times.user) + (times.system - prev_times.system)
+            cpu = min(100.0, max(0.0, used / elapsed * 100.0))
+        _CPU_CURSOR["times"], _CPU_CURSOR["at"] = times, now
+
+        return {
+            "cpu_percent": round(float(cpu), 1),
+            "memory_mb": round(float(mem_mb), 1),
+            "memory_percent": round(float(mem_pct), 2),
+            "threads": int(threads),
+            "sampled_at": round(now, 3),
+        }
+    except Exception as exc:  # 资源采集失败不能拖垮探针
+        return {"error": type(exc).__name__}
+
+
 def _combined_risk(liveness, physical) -> tuple:
     """综合风险 = 物理破防 70% + 信号质量缺口 30%（与 app.py 口径一致）。"""
     signal_gap = 100.0 * (1.0 - float(liveness.quality))
@@ -245,7 +314,11 @@ def _save_upload(upload: UploadFile) -> Path:
 
 
 @app.get("/", include_in_schema=False)
-def root() -> Dict[str, str]:
+def root():
+    """有 Vue 构建产物时直接吐首页，否则返回 API 元信息。"""
+    index = FRONTEND_DIST / "index.html"
+    if index.is_file():
+        return FileResponse(index)
     return {
         "service": "PoXiang Anti-Fraud API",
         "version": ENGINE_VERSION,
@@ -271,6 +344,7 @@ def health() -> HealthResponse:
         uptime_seconds=round(time.time() - STARTED_AT, 1),
         kb=_kb_stats(),
         modules=modules,
+        resources=_process_snapshot(),
     )
 
 
@@ -433,3 +507,35 @@ def kb_evolve(payload: KbEvolveRequest) -> KbEvolveResponse:
         kb=_kb_stats(),
         message="已写入 {}，热更新立即生效".format(entry.get("id", "")),
     )
+
+
+# ---------------------------------------------------------------------------
+# Vue SPA 同源托管（构建产物存在时才启用，纯 API 部署不受影响）
+# ---------------------------------------------------------------------------
+
+if SAMPLES_DIR.is_dir():
+    # 演示视频：前端「一键加载演示样本」通过 /samples/xxx.mp4 拉取后复用 detect 接口
+    app.mount("/samples", StaticFiles(directory=str(SAMPLES_DIR)), name="samples")
+
+if (FRONTEND_DIST / "index.html").is_file():
+    _assets = FRONTEND_DIST / "assets"
+    if _assets.is_dir():
+        app.mount("/assets", StaticFiles(directory=str(_assets)), name="assets")
+
+    @app.get("/{full_path:path}", include_in_schema=False)
+    async def spa_fallback(full_path: str):
+        """Vue Router history 模式兜底：非 API 路径统一返回 index.html。"""
+        reserved = ("api/", "docs", "redoc", "openapi.json", "health", "assets/", "samples/")
+        if full_path.startswith(reserved):
+            raise HTTPException(status_code=404, detail="Not Found")
+
+        if full_path:
+            candidate = (FRONTEND_DIST / full_path).resolve()
+            try:
+                inside = candidate.is_relative_to(FRONTEND_DIST.resolve())
+            except AttributeError:  # Python < 3.9 兜底
+                inside = str(candidate).startswith(str(FRONTEND_DIST.resolve()))
+            if inside and candidate.is_file():
+                return FileResponse(candidate)
+
+        return FileResponse(FRONTEND_DIST / "index.html")

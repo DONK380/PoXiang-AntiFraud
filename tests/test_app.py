@@ -76,20 +76,20 @@ def _assert_no_exception(at: AppTest, scene: str) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_冷启动渲染_无异常且恰好三个标签页():
+def test_冷启动渲染_无异常且恰好四个标签页():
     at = _new_app()
 
     _assert_no_exception(at, "冷启动首屏")
-    assert len(at.tabs) == 3, "预期 3 个标签页，实际 {} 个：{}".format(
+    assert len(at.tabs) == 4, "预期 4 个标签页，实际 {} 个：{}".format(
         len(at.tabs), [tab.label for tab in at.tabs]
     )
 
 
-def test_冷启动渲染_三个标签页名称符合产品定义():
+def test_冷启动渲染_四个标签页名称符合产品定义():
     at = _new_app()
 
     labels = [tab.label for tab in at.tabs]
-    assert labels == ["活体与物理破防鉴伪", "AI 蜜罐反制周旋", "司法级举证报告"], (
+    assert labels == ["活体与物理破防鉴伪", "AI 蜜罐反制周旋", "司法级举证报告", "☁️ 云原生观测台"], (
         "标签页名称与任务书不一致，实际：{}".format(labels)
     )
 

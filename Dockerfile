@@ -1,8 +1,28 @@
 # ============================================================
-# 破相 PoXiang · 生产镜像（v5.0 云原生）
-# 同一镜像同时承载 FastAPI 后端与 Streamlit 前端，
-# 由 docker-compose / K8s 通过 command 区分角色，减少镜像体积与构建时间。
+# 破相 PoXiang · 生产镜像（v5.0 云原生 · Vue 3 + FastAPI 单容器）
+#
+# 两阶段构建：
+#   1) node:20-alpine 编译 Vue 前端 → /frontend/dist
+#   2) python:3.11-slim 装后端依赖、预置 MediaPipe 模型，再把 dist 拷进来
+#
+# 一个镜像同时承载：Vue 静态站点 + FastAPI（同源，无跨域）
+# 另可由 compose / K8s 覆盖 command 起 Streamlit（双轨并行）
 # ============================================================
+
+# ---------- Stage 1：前端构建 ----------
+FROM node:20-alpine AS frontend
+
+WORKDIR /frontend
+
+# 先只拷依赖清单，命中缓存；package-lock.json 保证可复现安装
+COPY frontend/package.json frontend/package-lock.json ./
+RUN npm ci --no-audit --no-fund
+
+COPY frontend/ ./
+RUN npm run build && test -f dist/index.html
+
+
+# ---------- Stage 2：运行镜像 ----------
 FROM python:3.11-slim AS runtime
 
 # ---- 运行期系统依赖（MediaPipe LiteRT 需要 EGL，OpenCV 需要 GLib）----
@@ -19,7 +39,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
-    PYTHONPATH=/app
+    PYTHONPATH=/app \
+    PORT=7860
 
 WORKDIR /app
 
@@ -34,18 +55,25 @@ COPY modules/ ./modules/
 COPY data/ ./data/
 COPY app.py ./
 COPY .streamlit/ ./.streamlit/
+COPY scripts/prefetch_models.py ./scripts/prefetch_models.py
 
-# MediaPipe 模型首次运行会下载到 models/（已 gitignore），预建目录并交给非 root 用户
+# ---- 模型预置：11MB 视觉模型打进镜像，首次鉴伪从 85s 降到约 4s ----
+# 放在 USER 切换之前执行，下载完成后统一 chown 给 uid 10001
 RUN mkdir -p /app/models /app/evidence \
+    && python scripts/prefetch_models.py \
     && useradd --create-home --uid 10001 poxiang \
     && chown -R poxiang:poxiang /app
 
+# ---- 前端产物：来自 Stage 1，由 FastAPI 同源托管 ----
+COPY --from=frontend /frontend/dist ./frontend/dist
+
 USER poxiang
 
-EXPOSE 8000 8501
+# 7860 = 单容器全栈（Vue + API），8501 = Streamlit 角色
+EXPOSE 7860 8501
 
-# 默认以 API 角色启动；前端由 compose / K8s 覆盖 command
 HEALTHCHECK --interval=30s --timeout=5s --start-period=40s --retries=3 \
-    CMD python -c "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=4).status == 200 else 1)"
+    CMD python -c "import os,urllib.request,sys; port=os.getenv('PORT','7860'); sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:%s/health' % port, timeout=4).status == 200 else 1)"
 
-CMD ["uvicorn", "api.server:app", "--host", "0.0.0.0", "--port", "8000"]
+# 默认全栈角色；Streamlit 由 compose / K8s 覆盖 command
+CMD ["sh", "-c", "uvicorn api.server:app --host 0.0.0.0 --port ${PORT:-7860}"]
