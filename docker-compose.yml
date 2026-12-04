@@ -25,9 +25,23 @@ services:
       ALERT_WEBHOOK_URL: ${ALERT_WEBHOOK_URL:-}
       POXIANG_CORS_ORIGINS: ${POXIANG_CORS_ORIGINS:-*}
     volumes:
-      # 复用宿主机已下载的 MediaPipe 模型（约 11MB），避免每次起容器重新下载；
-      # 目录为空时容器仍会自动下载，行为与不挂载一致。
-      - ./models:/app/models
+      # 命名卷存放 MediaPipe 模型（约 11MB）：首次请求自动下载一次，之后跨重启复用。
+      # 用命名卷而不是 ./models 宿主目录：后者在全新 clone 时不存在，Docker 会建一个
+      # root 所有的空目录，容器内 uid 10001 无法写入，导致模型下载失败。
+      - poxiang-models:/app/models
+    # ---- 云原生运行时约束（Docker 侧即可生效）----
+    init: true                      # 作为 PID 1 收割僵尸进程，信号能透传给 uvicorn
+    stop_grace_period: 30s          # 优雅停机：给在途视频请求留 30s
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"               # 与 k8s deployment.yaml 的 limits 对齐
+          memory: 2G
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"             # 日志轮转，避免容器日志把磁盘写满
+        max-file: "3"
     healthcheck:
       test:
         - CMD
@@ -70,8 +84,21 @@ services:
       # 前端如需调用后端，走 compose 内网服务名
       POXIANG_API_BASE: http://poxiang-api:8000
     volumes:
-      # 与 API 共用宿主机模型缓存
-      - ./models:/app/models
+      # 与 API 共用同一个模型卷
+      - poxiang-models:/app/models
+    # ---- 云原生运行时约束 ----
+    init: true
+    stop_grace_period: 20s
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 1G
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     depends_on:
       poxiang-api:
         condition: service_healthy
@@ -91,3 +118,7 @@ services:
       retries: 3
       start_period: 30s
     restart: unless-stopped
+
+volumes:
+  # MediaPipe 模型缓存：不随容器删除而丢失，避免每次重建都重新下载
+  poxiang-models:
