@@ -11,7 +11,7 @@
 [![FastMCP](https://img.shields.io/badge/Protocol-FastMCP-6E40C9)](https://github.com/jlowin/fastmcp)
 [![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-**[🚀 立即在线体验](https://poxiang-antifraud.streamlit.app)** · [架构设计](#-系统架构) · [全链路流转](#-全链路数据流转) · [效果截图](#-效果截图) · [快速开始](#-快速开始本地部署)
+**[🚀 立即在线体验](https://poxiang-antifraud.streamlit.app)** · [架构设计](#-系统架构) · [全链路流转](#-全链路数据流转) · [效果截图](#-效果截图) · [部署指南](#-部署指南从零到一)
 
 </div>
 
@@ -204,75 +204,255 @@ PoXiang-AntiFraud/
 
 ---
 
-## 🚀 快速开始（本地部署）
+## 🚀 部署指南（从零到一）
 
-### 1. 环境准备
-- Python **3.10 及以上**
-- Git
+> 这一节面向**第一次接触 Docker** 的读者。命令可以直接复制，每一步都写了「在做什么」和「怎么算成功」。
+> 全程不需要预先安装 Python、数据库或 API Key。
 
-### 2. 克隆仓库
+### 0. 先看全貌
+
+整个部署就是三条命令：
+
+```bash
+git clone https://github.com/DONK380/PoXiang-AntiFraud.git
+cd PoXiang-AntiFraud
+docker compose up -d --build
+```
+
+跑起来之后你会得到两个服务：
+
+| 访问地址 | 内容 | 说明 |
+| :--- | :--- | :--- |
+| <http://localhost:8501> | Streamlit 主界面 | 三个标签页：鉴伪 / 蜜罐 / 举证报告 |
+| <http://localhost:8000/docs> | FastAPI Swagger | 四个接口可直接 Try it out |
+| <http://localhost:8000/health> | 健康检查 | 返回版本、知识库条数、模块状态 |
+
+**耗时预期**：首次构建 3–8 分钟（要下载约 1.5GB 的 Python 依赖），之后每次启动 20 秒左右。
+
+---
+
+### 1. 安装 Docker Desktop
+
+#### 1.1 下载
+
+打开 <https://www.docker.com/products/docker-desktop/>，按系统下载：
+
+- **Windows**（64 位，Win10 22H2 / build 19045 及以上，或 Win11）
+- **macOS**（Intel 芯片选 x86，M 系列选 Apple Silicon）
+- **Linux**（Ubuntu / Debian 用 `curl -fsSL https://get.docker.com | sh` 更轻量，不需要 Desktop）
+
+#### 1.2 Windows 用户注意 WSL2
+
+Docker Desktop 在 Windows 上依赖 WSL2（Windows Subsystem for Linux）。如果这台机器从没装过：
+
+```powershell
+# 管理员 PowerShell
+wsl --install
+# 执行完需要重启电脑
+```
+
+安装 Docker Desktop 时保持勾选 **Use WSL 2 instead of Hyper-V**，其余默认即可。
+
+> 安装目录可以用 `Docker Desktop Installer.exe install --installation-dir="D:\Docker" --wsl-default-data-root="D:\Docker\wsl-data"` 改到非系统盘（数据盘会占几个 GB）。
+
+#### 1.3 验证安装（三条都要过）
+
+```bash
+docker --version              # 有版本号输出即可（本文实测 29.x）
+docker compose version        # 期望 Docker Compose version v2.x
+docker run --rm hello-world   # 期望打印 Hello from Docker!
+```
+
+三条命令分别验证：**CLI 有没有装好**、**Compose 插件在不在**、**引擎能不能真的跑容器**。
+
+常见情况：
+
+| 现象 | 原因 | 解决 |
+| :--- | :--- | :--- |
+| `docker: command not found` | 终端是在安装前打开的，PATH 没刷新 | 关掉终端重开 |
+| `Cannot connect to the Docker daemon` | Docker Desktop 没启动 | 打开它，等托盘鲸鱼图标变绿 |
+| `hello-world` 卡住不动 | 拉不到 Docker Hub | 见第 10 节 Q5（配置代理或直连） |
+
+---
+
+### 2. 获取代码
+
 ```bash
 git clone https://github.com/DONK380/PoXiang-AntiFraud.git
 cd PoXiang-AntiFraud
 ```
 
-### 3. 创建虚拟环境并安装依赖（推荐）
-```bash
-# Windows
-python -m venv venv
-venv\Scripts\activate
-
-# macOS / Linux
-python3 -m venv venv
-source venv/bin/activate
-
-# 安装依赖
-pip install -r requirements.txt
-```
-
-### 4. 配置密钥（可选）
-项目支持**零配置演示模式**（未填 Key 时自动降级为内置模拟数据，保证开箱即用）。如需体验真实大模型蜜罐与外部手机告警，可采用以下任一方式配置：
-- **方式 A（推荐）**：启动网页后，直接在左侧边栏的密码框中输入 `API Key`、`Base URL`（兼容 OpenAI / DeepSeek / 硅基流动格式）及可选的 `Webhook URL`。
-- **方式 B**：在根目录新建 `.env` 文件（该文件已被 `.gitignore` 严格忽略，绝不会上传）：
-  ```env
-  OPENAI_API_KEY=your_api_key_here
-  OPENAI_BASE_URL=https://api.deepseek.com/v1
-  ALERT_WEBHOOK_URL=https://open.feishu.cn/open-apis/bot/v2/hook/your_token
-  ```
-
-### 5. 启动应用
-```bash
-streamlit run app.py
-```
-启动后浏览器将自动打开 `http://localhost:8501`。
+没装 git 的话，点 GitHub 页面右上角 **Code → Download ZIP**，解压后进入目录，效果一样。
 
 ---
 
-## ☁️ 云原生部署指南（Docker & Kubernetes）
-
-v5.0 把核心能力拆成独立 REST API：Streamlit 前端与 FastAPI 后端**共用同一镜像、不同启动命令**，既不影响现有 Streamlit Cloud 公网部署，也能在容器 / K8s 中水平伸缩。
-
-### 1. 一键本地编排
+### 3. 启动
 
 ```bash
-docker compose up --build
+docker compose up -d --build
 ```
 
-| 服务 | 端口 | 说明 |
-| :--- | ---: | :--- |
-| `poxiang-api` | 8000 | FastAPI + Swagger，健康检查 `GET /health` |
-| `poxiang-web` | 8501 | Streamlit 前端，`depends_on: service_healthy` 等 API 就绪后再启动 |
+这条命令做了三件事：
 
-> 首次运行视频鉴伪时，MediaPipe 需要两个 `.task` 模型（约 11MB）。compose 用命名卷 `poxiang-models` 缓存它们：**第一次请求自动下载一次**（网络好时几秒，慢时可能超过 1 分钟），之后即使 `docker compose down` 再重建容器也不会重复下载。
-> 该卷由 Docker 自动创建，权限与容器内用户一致，无需手动建目录。
+1. **`--build`**：按 `Dockerfile` 构建镜像——装 Linux 图形库 → 装 Python 依赖 → 拷入代码
+2. **建网络**：创建一个内部网络，让 api 和 web 两个容器能互相访问
+3. **按依赖启动**：先起 `poxiang-api`，等它的健康检查通过，再起 `poxiang-web`
 
-启动后可直接访问：
+`-d` 表示后台运行。**不加 `-d` 会把日志一直刷在终端里**，看起来像卡住，其实是在正常运行——面试演示时建议加 `-d`。
 
-- Swagger 交互文档：<http://localhost:8000/docs>
-- 健康检查：<http://localhost:8000/health>
-- 前端界面：<http://localhost:8501>
+成功时终端会打印：
 
-### 2. API 一览
+```
+✔ Container poxiang-api  Healthy
+✔ Container poxiang-web  Started
+```
+
+---
+
+### 4. 确认部署成功（三步）
+
+**第一步：看容器状态**
+
+```bash
+docker compose ps
+```
+
+```
+NAME          STATUS                    PORTS
+poxiang-api   Up 25 seconds (healthy)   0.0.0.0:8000->8000/tcp
+poxiang-web   Up 15 seconds (healthy)   0.0.0.0:8501->8501/tcp
+```
+
+两行都要是 `Up ... (healthy)`：
+
+- `starting` → 还在初始化，等 10 秒再看
+- `restarting` 或 `unhealthy` → 起不来，进第二步看日志
+
+**第二步：看接口**
+
+```bash
+curl http://localhost:8000/health
+```
+
+期望的关键字段：
+
+```json
+{"status":"ok","version":"5.0.0","kb":{"documents":320,"categories":10}}
+```
+
+**第三步：看界面**
+
+浏览器打开 <http://localhost:8501>，能看到暗黑风界面、左侧显示「320 条话术 / 10 类」，就是完整成功。
+
+失败时第一时间看日志，而不是猜：
+
+```bash
+docker compose logs --tail 50 api
+docker compose logs --tail 50 web
+```
+
+---
+
+### 5. 演示路径
+
+部署成功后就该看效果了，按顶部 [🎬 三分钟演示路径](#-三分钟演示路径) 走一遍即可——
+六步覆盖视频鉴伪、蜜罐反制、知识沉淀、PDF 举证和 Swagger。
+
+---
+
+### 6. 常用命令
+
+| 目的 | 命令 |
+| :--- | :--- |
+| 启动 | `docker compose up -d` |
+| 停止（保留容器和数据） | `docker compose stop` |
+| 删除容器与网络（保留镜像、模型卷） | `docker compose down` |
+| 连模型卷一起清空 | `docker compose down -v` |
+| 重新构建镜像 | `docker compose build` |
+| 强制全量重建（不用缓存） | `docker compose build --no-cache` |
+| 实时看日志 | `docker compose logs -f api` |
+| 进容器里排查 | `docker exec -it poxiang-api sh` |
+
+---
+
+### 7. 不用 Docker 的跑法（本地 Python）
+
+如果只想快速看界面、不想装 Docker：
+
+```bash
+python -m venv venv
+# Windows: venv\Scripts\activate
+# macOS/Linux: source venv/bin/activate
+pip install -r requirements.txt
+streamlit run app.py
+```
+
+浏览器会打开 <http://localhost:8501>。注意这种方式**只有前端**，没有 8000 端口的 FastAPI 服务。
+
+**API Key 是可选的**：不填时自动进入演示模式（RAG 检索 + 模板化反制 + 模拟告警），全链路照样能走通。要体验真实大模型，在侧边栏填 Key，或在根目录建 `.env`：
+
+```env
+OPENAI_API_KEY=your_api_key_here
+OPENAI_BASE_URL=https://api.deepseek.com/v1
+ALERT_WEBHOOK_URL=https://open.feishu.cn/open-apis/bot/v2/hook/your_token
+```
+
+---
+
+### 8. 部署到云服务器（进阶）
+
+#### 8.1 单机部署（最简单）
+
+以 Ubuntu 22.04 云主机为例：
+
+```bash
+# 1) 装 Docker
+curl -fsSL https://get.docker.com | sh
+sudo usermod -aG docker $USER      # 重新登录后就不用 sudo 了
+
+# 2) 拉代码并启动
+git clone https://github.com/DONK380/PoXiang-AntiFraud.git
+cd PoXiang-AntiFraud
+docker compose up -d --build
+```
+
+在云厂商控制台的**安全组**里放行 `8501`（前端）和 `8000`（API），然后用 `http://公网IP:8501` 访问。
+
+> **安全提醒**：8000 的 API 没有任何鉴权，直接暴露公网等于把算力借给别人。生产环境建议只开 80/443，用 Nginx 反代 + HTTPS，API 仅内网可达；或加一层 API Key 校验。
+
+#### 8.2 Kubernetes
+
+前置条件：一个可用集群、`kubectl`、`metrics-server`（HPA 依赖它采集 CPU）、镜像已推送到你的 registry。
+
+```bash
+# 1) 注入密钥（不写进 YAML、不入库；不创建也能用演示模式）
+kubectl create secret generic poxiang-secrets \
+  --from-literal=OPENAI_API_KEY='sk-...' \
+  --from-literal=ALERT_WEBHOOK_URL='https://open.feishu.cn/...'
+
+# 2) 应用全部清单（Deployment + Service + HPA）
+kubectl apply -f k8s/
+
+# 3) 观察发布与弹性伸缩
+kubectl rollout status deploy/poxiang-api
+kubectl get hpa poxiang-api -w
+```
+
+| 项 | 配置 |
+| :--- | :--- |
+| 副本 | 常态 **2**，CPU 利用率 > **70%** 扩容，上限 **6** |
+| 探针 | `startupProbe` / `readinessProbe` / `livenessProbe` 均打 `/health` |
+| 资源 | requests `250m / 512Mi`，limits `2000m / 2Gi`（视频鉴伪是纯 CPU 密集型：1 核约 40s，2 核约 5s） |
+| 镜像 | `ghcr.io/donk380/poxiang-antifraud:5.0.0`（CI 目前只做构建验证，推送步骤已在工作流中预留注释） |
+
+> 即使没创建 Secret，Pod 也能正常启动（`optional: true`），自动降级为演示模式，不会 CrashLoopBackOff。
+> 构建上下文由 `.dockerignore` 瘦身，`.env` / 测试视频 / 模型文件不会进入镜像层。
+>
+> **验证边界（如实说明）**：`k8s/` 三份清单的字段与 API 版本已通过 YAML 解析与人工核对，**尚未在真实 K8s 集群 apply 过**（HPA 需要 metrics-server，本项目未做集群联调）。本地实际运行的是 `docker compose`，即单机容器编排；K8s 部分定位为「可直接部署的生产清单」。
+
+---
+
+### 9. API 一览
 
 | 方法 | 路径 | 用途 |
 | :--- | :--- | :--- |
@@ -292,33 +472,43 @@ curl -X POST http://localhost:8000/api/v1/detect/video \
   -F "file=@test_samples/face_sample_12s.mp4"
 ```
 
-### 3. Kubernetes 部署
+---
+
+### 10. 常见问题（部署排错）
+
+#### Q1：`Cannot connect to the Docker daemon`
+Docker Desktop 没启动。它是手动启动的，**开机不会自动运行**——先打开它，等托盘鲸鱼图标变绿、界面显示 Engine running。
+
+#### Q2：`Bind for 0.0.0.0:8000 failed: port is already allocated`
+端口被占用。先查是谁：
 
 ```bash
-# 1) 注入密钥（不写进 YAML、不入库）
-kubectl create secret generic poxiang-secrets \
-  --from-literal=OPENAI_API_KEY='sk-...' \
-  --from-literal=ALERT_WEBHOOK_URL='https://open.feishu.cn/...'
-
-# 2) 应用全部清单（Deployment + Service + HPA）
-kubectl apply -f k8s/
-
-# 3) 观察发布与弹性伸缩
-kubectl rollout status deploy/poxiang-api
-kubectl get hpa poxiang-api -w
+netstat -ano | findstr :8000     # Windows
+lsof -i :8000                    # macOS / Linux
 ```
 
-| 项 | 配置 |
-| :--- | :--- |
-| 副本 | 常态 **2**，CPU 利用率 > **70%** 扩容，上限 **6** |
-| 探针 | `startupProbe` / `readinessProbe` / `livenessProbe` 均打 `/health` |
-| 资源 | requests `250m / 512Mi`，limits `2000m / 2Gi`（视频鉴伪是纯 CPU 密集型：1 核约 40s，2 核约 5s） |
-| 镜像 | `ghcr.io/donk380/poxiang-antifraud:5.0.0`（CI 目前只做构建验证，推送步骤已在工作流中预留） |
+要么停掉占用进程，要么改 `docker-compose.yml` 里的端口映射（例如 `"18000:8000"`），访问地址相应变成 `localhost:18000`。
 
-> 即使没创建 Secret，Pod 也能正常启动（`optional: true`），自动降级为演示模式，不会 CrashLoopBackOff。
-> 构建上下文由 `.dockerignore` 瘦身，`.env` / 测试视频 / 模型文件不会进入镜像层。
->
-> **验证边界（如实说明）**：`k8s/` 三份清单的字段与 API 版本已通过 YAML 解析与人工核对，**尚未在真实 K8s 集群 apply 过**（HPA 需要 metrics-server，本项目未做集群联调）。本地实际运行的是 `docker compose`，即单机容器编排；K8s 部分定位为「可直接部署的生产清单」。
+#### Q3：第一次上传视频等了很久
+MediaPipe 需要两个 `.task` 模型（约 11MB），首次请求下载到命名卷 `poxiang-models`，网络好时几秒，慢时可能超过 1 分钟。**之后不会重复下载**，`docker compose down` 再重建容器也保留。
+
+#### Q4：页面白屏、标题显示「Streamlit」
+页面是在容器重建期间打开的，WebSocket 没连上。按 `Ctrl + F5` 强刷，或关掉标签重开；仍不行用无痕窗口（排除广告拦截插件拦截 `_stcore/stream`）。
+
+#### Q5：`docker compose build` 卡在 `load metadata for docker.io/library/python:3.11-slim`
+Docker 拉不到 Docker Hub。国内网络可给 Docker Desktop 配代理，或在代理软件里把 `docker.io` / `docker.com` 设为直连；确认网络可用后先单独执行：
+
+```bash
+docker pull python:3.11-slim
+```
+
+拉取成功再 `build`，基础镜像就会走本地缓存。
+
+#### Q6：没有 API Key 能跑吗
+能。不填 Key 时自动进入演示模式：RAG 检索 + 模板化反制话术 + 模拟告警，全链路可走通，只是不会真调用大模型。
+
+#### Q7：容器起来了，但 `docker compose ps` 一直 `starting`
+首次启动时 api 要初始化 ChromaDB（约 1.7 秒灌 320 条向量）并加载 MediaPipe，通常 30 秒内转 healthy。超过 2 分钟仍是 `starting`，看 `docker compose logs api` 是否有 Python 异常。
 
 ---
 
@@ -359,35 +549,6 @@ kubectl get hpa poxiang-api -w
 - **密钥零硬编码**：所有大模型 API Key 与告警 Webhook 均通过运行时侧边栏输入、`st.secrets` 或本地 `.env` 注入，源码中零敏感信息。
 - **数据隐私隔离**：`.gitignore` 严格拦截本地测试视频（`*.mp4`）、生成的举证报告（`*.pdf`）及本地向量库缓存（`chroma_db/`）。
 - **跨平台云端适配**：针对 Linux 云端容器环境，通过 `opencv-python-headless`、`packages.txt` 以及 `pysqlite3-binary` 运行时动态替换，解决无头环境与 ChromaDB SQLite 版本冲突问题。
-
----
-
-## ❓ 常见问题（部署排错）
-
-**Q1：`docker compose up` 报 `Cannot connect to the Docker daemon`**
-Docker Desktop 没启动。它是手动启动的，开机不会自动运行——先打开它，等托盘鲸鱼图标变绿、显示 Engine running。
-
-**Q2：`Bind for 0.0.0.0:8000 failed: port is already allocated`**
-端口被占了。先看是谁：
-
-```bash
-netstat -ano | findstr :8000     # Windows
-lsof -i :8000                    # macOS / Linux
-```
-
-要么停掉那个进程，要么改 `docker-compose.yml` 里的端口映射（如 `"18000:8000"`），访问地址随之变成 `localhost:18000`。
-
-**Q3：第一次上传视频等了很久**
-MediaPipe 需要两个 `.task` 模型（约 11MB），首次请求会下载到命名卷 `poxiang-models` 里，网络好时几秒，慢时可能超过 1 分钟。**之后不会重复下载**，即使 `docker compose down` 再重建容器也保留。
-
-**Q4：页面白屏、标题显示「Streamlit」**
-页面是在容器重建期间打开的，WebSocket 没连上。按 `Ctrl + F5` 强刷，或关掉标签重开。仍不行就用无痕窗口（排除广告拦截插件拦截 `_stcore/stream`）。
-
-**Q5：`docker compose build` 卡在 `load metadata for docker.io/library/python:3.11-slim`**
-Docker 拉不到 Docker Hub。国内网络可给 Docker Desktop 配代理，或在代理软件里把 `docker.io` / `docker.com` 设为直连；确认可用后先单独执行 `docker pull python:3.11-slim`，成功再 `build`。
-
-**Q6：没有 API Key 能跑吗？**
-能。不填 Key 时自动进入演示模式：RAG 检索 + 模板化反制话术 + 模拟告警，全链路可走通，只是不会真调用大模型。
 
 ---
 
