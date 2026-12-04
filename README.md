@@ -246,6 +246,8 @@ docker compose up --build
 | `poxiang-api` | 8000 | FastAPI + Swagger，健康检查 `GET /health` |
 | `poxiang-web` | 8501 | Streamlit 前端，`depends_on: service_healthy` 等 API 就绪后再启动 |
 
+> 首次运行视频鉴伪时，MediaPipe 需要两个 `.task` 模型（约 11MB）。compose 已把宿主机的 `./models` 挂进容器复用；目录为空时容器仍会自动下载，只是首次请求会慢一些。
+
 启动后可直接访问：
 
 - Swagger 交互文档：<http://localhost:8000/docs>

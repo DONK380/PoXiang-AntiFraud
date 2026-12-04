@@ -24,6 +24,10 @@ services:
       OPENAI_MODEL: ${OPENAI_MODEL:-gpt-4o-mini}
       ALERT_WEBHOOK_URL: ${ALERT_WEBHOOK_URL:-}
       POXIANG_CORS_ORIGINS: ${POXIANG_CORS_ORIGINS:-*}
+    volumes:
+      # 复用宿主机已下载的 MediaPipe 模型（约 11MB），避免每次起容器重新下载；
+      # 目录为空时容器仍会自动下载，行为与不挂载一致。
+      - ./models:/app/models
     healthcheck:
       test:
         - CMD
@@ -65,6 +69,9 @@ services:
       ALERT_WEBHOOK_URL: ${ALERT_WEBHOOK_URL:-}
       # 前端如需调用后端，走 compose 内网服务名
       POXIANG_API_BASE: http://poxiang-api:8000
+    volumes:
+      # 与 API 共用宿主机模型缓存
+      - ./models:/app/models
     depends_on:
       poxiang-api:
         condition: service_healthy
