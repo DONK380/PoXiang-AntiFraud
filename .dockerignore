@@ -47,10 +47,8 @@ evidence/
 docs/images
 *.log
 
-# ---- 测试与开发脚本 ----
+# ---- 测试（scripts/ 必须进镜像：/api/v1/kb/clean 与联网采集都依赖它）----
 tests/
-scripts/
-!scripts/prefetch_models.py
 docker-compose.yml
 k8s/
 

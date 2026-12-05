@@ -26,7 +26,8 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from api.database import SessionLocal, init_db  # noqa: E402
-from api.models import AntifraudKB  # noqa: E402
+from api.models import AntifraudKB, HoneypotLog  # noqa: E402
+from modules.agent.classify import build_title, infer_category, infer_intent, is_dirty  # noqa: E402
 
 KB_JSON = PROJECT_ROOT / "data" / "antifraud_kb.json"
 
@@ -81,11 +82,7 @@ def normalize_category(raw: Any, scene: str, script: str, keywords: Iterable[str
     if value and value not in {"uncategorized", "Uncategorized", "未分类", "其他", "unknown"}:
         return value, False
 
-    haystack = " ".join([scene, script, " ".join(keywords)]).lower()
-    for category, words in CATEGORY_KEYWORDS.items():
-        if any(word.lower() in haystack for word in words):
-            return category, True
-    return "其他诈骗", True
+    return infer_category(" ".join([scene, script, " ".join(keywords)])), True
 
 
 def normalize_risk(raw: Any) -> Tuple[str, bool]:
@@ -164,8 +161,30 @@ def load_raw_entries() -> List[Dict[str, Any]]:
     return list(data)
 
 
+def fix_dirty_rows() -> Dict[str, int]:
+    """清理历史「未识别 / 未分类」脏数据（数据库层）。"""
+    fixed_kb = 0
+    fixed_hp = 0
+    with SessionLocal() as db:
+        for row in db.query(AntifraudKB).all():
+            if is_dirty(row.category) or "未识别" in (row.scene or ""):
+                text = "{} {}".format(row.scene or "", row.scam_script or "")
+                category = infer_category(text)
+                row.category = category
+                if is_dirty(row.scene) or "未识别" in (row.scene or ""):
+                    row.scene = build_title(text, category)
+                fixed_kb += 1
+
+        for row in db.query(HoneypotLog).filter(HoneypotLog.intent.like("未识别%")).all():
+            row.intent = infer_intent("{} {}".format(row.utterance or "", row.reply or ""))
+            fixed_hp += 1
+
+        db.commit()
+    return {"kb_dirty_fixed": fixed_kb, "honeypot_dirty_fixed": fixed_hp}
+
+
 def run(force: bool = False) -> Dict[str, Any]:
-    """执行清洗并入库；``force=True`` 时先清空表再全量重建。"""
+    """执行清洗并增量入库（按 content_hash 去重）；``force=True`` 时清空重建。"""
     init_db()
     entries, stats = clean_entries(load_raw_entries())
 
@@ -173,16 +192,10 @@ def run(force: bool = False) -> Dict[str, Any]:
         if force:
             db.query(AntifraudKB).delete()
             db.flush()
-        else:
-            existing = db.query(AntifraudKB.content_hash).all()
-            if existing:
-                stats["inserted"] = 0
-                stats["skipped_existing"] = len(existing)
-                stats["total_in_db"] = len(existing)
-                db.commit()
-                return stats
 
         existing = {row[0] for row in db.query(AntifraudKB.content_hash).all()}
+        stats["skipped_existing"] = len(existing)
+
         inserted = 0
         for entry in entries:
             if entry["content_hash"] in existing:
@@ -195,6 +208,8 @@ def run(force: bool = False) -> Dict[str, Any]:
         stats["inserted"] = inserted
         stats["total_in_db"] = db.query(AntifraudKB).count()
 
+    # 无论是否本次入库，都清理历史上「未识别 / 未分类」的脏行
+    stats.update(fix_dirty_rows())
     return stats
 
 

@@ -2,6 +2,7 @@
 import { computed, onActivated, onDeactivated, onMounted, onUnmounted, reactive, ref } from "vue";
 import { useRoute } from "vue-router";
 import { loadState, clearState } from "../composables/usePersist";
+import { buildKeywords, buildScene, inferCategory, isDirty } from "../composables/useClassify";
 
 const route = useRoute();
 
@@ -226,15 +227,23 @@ async function fillFromHoneypot() {
     if (item) {
       const cards = item.entities?.cards || [];
       const links = item.entities?.links || [];
+      const text = `${item.utterance || ""} ${item.reply || ""}`;
+      const dirty = isDirty(item.intent);
+      const category = dirty ? inferCategory(text) : categoryOf(item.intent);
+      const keywords = dirty
+        ? buildKeywords(text, category, 5)
+        : [...new Set([item.intent || "", ...cards, ...links])].slice(0, 5);
       applyPrefill({
-        scene: `${item.intent || "蜜罐会话"}（历史会话 ${String(item.session_id || "").slice(-6)}）`,
+        scene: dirty ? buildScene(text, category) : `${item.intent}（历史会话 ${String(item.session_id || "").slice(-6)}）`,
         scamScript: item.utterance || "",
         counterStrategy: item.reply || "",
-        category: categoryOf(item.intent),
+        category,
         riskLevel: cards.length || links.length ? "high" : "medium",
-        keywords: [...new Set([item.intent || "", ...cards, ...links])].slice(0, 8).join(",")
+        keywords: keywords.join(",")
       });
-      flywheelMsg.value = "已从最近蜜罐会话填充（含卡号与反制话术）";
+      flywheelMsg.value = dirty
+        ? "会话意图未识别，已按话术关键词自动归类并填入"
+        : "已从最近蜜罐会话填充（含卡号与反制话术）";
       return;
     }
   } catch (err) {

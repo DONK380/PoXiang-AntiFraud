@@ -80,7 +80,7 @@ graph TD
 
     subgraph 智能体编排层
         API --> D1[LangGraph 状态机工作流]
-        D1 <--> D2[(ChromaDB<br/>360 条反诈话术 RAG)]
+        D1 <--> D2[(ChromaDB<br/>370 条反诈话术 RAG)]
         D1 --> D3[正则提取涉诈账号/链接]
     end
     
@@ -106,7 +106,7 @@ flowchart LR
     B2 --> C
     C -->|中高风险| D[LangGraph 蜜罐状态机]
     C -->|低风险| Z[放行并写入审计]
-    D <--> E[(ChromaDB<br/>360 条自进化库)]
+    D <--> E[(ChromaDB<br/>370 条自进化库)]
     D --> F[FastMCP 工具链]
     F --> G[Webhook 紧急告警<br/>飞书 / 钉钉 / 企微]
     F --> H[司法级 PDF 归档<br/>SHA-256 防篡改]
@@ -126,6 +126,7 @@ flowchart LR
 | :--- | :--- | :--- |
 | `GET` | `/health` | 引擎版本、知识库条数、模块可用性、CPU/内存、数据库状态 |
 | `POST` | `/api/v1/detect/video` | 上传视频 → rPPG + MediaPipe 结构化报告（自动入库） |
+| `POST` | `/api/v1/liveness/analyze` | 同上（别名），额外返回 `pipeline_steps` 五步真实耗时 |
 | `GET` | `/api/v1/history/videos` | 鉴伪历史（含完整报告 payload，可回看） |
 | `POST` | `/api/v1/honeypot/chat` | 诈骗话术 → 反制回复 + 涉诈情报（自动入库） |
 | `GET` | `/api/v1/history/honeypot` | 蜜罐对话历史（意图 / 卡号 / MCP 调用） |
@@ -197,7 +198,7 @@ curl -X POST http://localhost:8080/api/v1/detect/video \
 
 | 环节 | 实现 |
 | :--- | :--- |
-| **离线语料** | `data/antifraud_kb.json`：**360 条 / 10 类**（含 40 条 AIGC 视频诈骗专项存量），字段 `id` / `title` / `content` / `category` / `scam_script` / `risk_level` / `counter_strategy` / `keywords` |
+| **离线语料** | `data/antifraud_kb.json`：**370 条 / 10 类**（含 40 条 AIGC 视频诈骗专项存量），字段 `id` / `title` / `content` / `category` / `scam_script` / `risk_level` / `counter_strategy` / `keywords` |
 | **在线检索** | ChromaDB 内存实例 + 字符 n-gram 哈希向量（不下载 embedding 模型、不产生 `chroma_db/`）；同一份语料经 ETL 落入 `antifraud_kb` 供统计与清洗 |
 | **新套路沉淀** | 蜜罐页「沉淀上链」与观测台「知识飞轮」：一键从会话提炼 → 写入内存集合与 `antifraud_kb`（热更新，下一次检索即命中）→ 可导出 |
 | **联网采集** | 飞轮页「🌐 一键联网采集」或 `POST /api/v1/kb/web-harvest`：检索最新视频诈骗新闻 → 规则/LLM 结构化 → 去重入库 → RAG 热更新；网络受限自动降级内置扩展池 |
@@ -245,7 +246,7 @@ PoXiang-AntiFraud/
 ├── assets/
 │   └── demo/                     # 内置演示视频（370KB，随镜像分发）
 ├── data/
-│   ├── antifraud_kb.json         # 360 条反诈语料源文件（含 40 条 AIGC 视频专项）
+│   ├── antifraud_kb.json         # 370 条反诈语料源文件（含 40 条 AIGC 视频专项）
 │   └── poxiang.db                # 运行时 SQLite（gitignore）
 ├── scripts/
 │   ├── clean_and_seed_db.py      # 清洗 + 入库（去重 / 修分类 / 标准化风险）
@@ -459,7 +460,7 @@ curl http://localhost:8080/health
 期望的关键字段：
 
 ```json
-{"status":"ok","version":"5.0.0","kb":{"documents":360,"categories":10}}
+{"status":"ok","version":"5.0.0","kb":{"documents":370,"categories":10}}
 ```
 
 **第三步：看界面**
@@ -601,7 +602,7 @@ docker pull python:3.11-slim
 | rPPG 频谱分析 | 12 s / 144 帧 / 768×432 | **1.26 s** | Haar 检测 + 三块 ROI 独立 FFT |
 | 物理破防检测 | 12 s / 144 帧 @ 12 FPS | **86.2 s**（Windows）/ **≈2.7 s**（Linux 容器） | MediaPipe 1.3 CPU delegate 平台差异显著 |
 | FastAPI 视频鉴伪 | 12 s 视频，HTTP 全链路 | **86.7 s**（Windows）/ **4.0 s**（Linux 容器） | 线上容器口径约 4 s |
-| 知识库加载 | 360 条灌入 Chroma 内存 | **0.36 s** | 仅 `get_store()`；全模块导入另计 7.2 s |
+| 知识库加载 | 370 条灌入 Chroma 内存 | **0.36 s** | 仅 `get_store()`；全模块导入另计 7.2 s |
 | 冷启动常驻内存 | 核心模块 + 360 条知识库 | **312.7 MB**（解释器基线 25.3 MB，增量 287.4 MB） | `psutil` 读 RSS |
 | 威胁情报校验 | 单次 MCP `tools/call` | **23 ms** | 真 MCP 内存传输 |
 | 司法级 PDF 生成 | 六章节 / 2 页 | **31–46 ms** | reportlab + SHA-256，约 6.6 KB |
@@ -657,7 +658,7 @@ python scripts/run_benchmark.py --skip-video  # 只跑内存与抽取（约 20 �
 
 | 项 | 现状 | 影响 |
 | :--- | :--- | :--- |
-| 检索后端 | 进程内嵌入式 ChromaDB，重启回到 360 条 JSON 基线 | 多副本之间不共享新增条目，属于单机边界 |
+| 检索后端 | 进程内嵌入式 ChromaDB，重启回到 370 条 JSON 基线 | 多副本之间不共享新增条目，属于单机边界 |
 | K8s | 清单通过 `kubeconform -strict` 静态校验，**未在真实集群 apply** | HPA 未经真实压测，属「生产清单就绪」而非「已验证」 |
 | 并发 | uvicorn 单 worker + CPU 密集推理 | 2 核下单容器约 3–5 路并发鉴伪即打满 |
 | 鉴权 | API 无鉴权 | 公网部署需自行加网关 / Basic Auth |

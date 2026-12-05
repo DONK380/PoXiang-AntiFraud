@@ -218,6 +218,14 @@ class SignalPayload(BaseModel):
     spectrum: SignalSpectrum = Field(default_factory=SignalSpectrum)
 
 
+class PipelineStep(BaseModel):
+    id: int
+    name: str
+    ms: int
+    detail: str
+    status: str = "done"
+
+
 class DetectResponse(BaseModel):
     request_id: str
     engine: str
@@ -227,6 +235,7 @@ class DetectResponse(BaseModel):
     liveness: LivenessReport
     physical: Optional[PhysicalReport] = None
     signal: Optional[SignalPayload] = Field(default=None, description="波形 / 频谱（缺失时为 null）")
+    pipeline_steps: List[PipelineStep] = Field(default_factory=list, description="五步解析流水线真实耗时")
     warnings: List[str] = Field(default_factory=list)
 
 
@@ -429,6 +438,33 @@ def _persist_honeypot(request: ChatRequest, response: ChatResponse) -> None:
         pass
 
 
+def _build_pipeline(rppg_result, physical, physical_s, fusion_s, risk, verdict) -> List[PipelineStep]:
+    """把一次检测拆成五步，回填真实耗时与摘要。"""
+    timings = getattr(rppg_result, "timings", {}) or {}
+    frames = int(timings.get("frames", getattr(rppg_result, "frames_analyzed", 0)))
+    fps = timings.get("fps", 0)
+    physical_frames = int(getattr(physical, "frames_analyzed", 0)) if physical is not None else 0
+    events = len(getattr(physical, "events", [])) if physical is not None else 0
+
+    steps = [
+        (1, "视频解码与预处理", timings.get("decode_s", 0.0),
+         "{} 帧 @ {} fps · 截取前 15 秒核心片段".format(frames, fps)),
+        (2, "抽帧与人脸 ROI 定位", timings.get("roi_s", 0.0),
+         "三块 ROI（额头 / 左颊 / 右颊）逐帧采样"),
+        (3, "rPPG 生理信号提取", timings.get("signal_s", 0.0),
+         "0.7–3.5 Hz 带通滤波 + FFT，心率 {} BPM / SNR {} dB".format(
+             round(float(rppg_result.bpm), 1), round(float(rppg_result.snr_db), 2))),
+        (4, "MediaPipe 物理破防扫描", physical_s,
+         "{} 帧 @ 12 FPS · 物理事件 {} 条".format(physical_frames, events)),
+        (5, "多模态加权融合与结论", fusion_s,
+         "物理 70% + 信号质量 30% → 风险 {}（{}）".format(risk, verdict)),
+    ]
+    return [
+        PipelineStep(id=i, name=name, ms=int(round(seconds * 1000)), detail=detail)
+        for i, name, seconds, detail in steps
+    ]
+
+
 def _combined_risk(liveness, physical) -> tuple:
     """综合风险 = 物理破防 70% + 信号质量缺口 30%（与 app.py 口径一致）。"""
     signal_gap = 100.0 * (1.0 - float(liveness.quality))
@@ -531,6 +567,13 @@ def health() -> HealthResponse:
     tags=["鉴伪"],
     summary="视频活体与物理破防检测",
 )
+@app.post(
+    "/api/v1/liveness/analyze",
+    response_model=DetectResponse,
+    tags=["鉴伪"],
+    summary="视频鉴伪（别名，返回五步流水线耗时）",
+    include_in_schema=True,
+)
 async def detect_video(file: UploadFile = File(..., description="mp4 / mov / avi / mkv / webm，≤500MB")) -> DetectResponse:
     """上传视频，异步执行 rPPG + MediaPipe 流水线并返回结构化报告。
 
@@ -553,6 +596,7 @@ async def detect_video(file: UploadFile = File(..., description="mp4 / mov / avi
             raise HTTPException(status_code=500, detail="rPPG 分析异常：{}".format(type(exc).__name__)) from exc
 
         physical_result, physical_error = None, None
+        _t_physical = time.perf_counter()
         try:
             physical_result = await run_in_threadpool(
                 physical_module.analyze_video, path, sample_fps=12, max_seconds=15.0
@@ -561,11 +605,22 @@ async def detect_video(file: UploadFile = File(..., description="mp4 / mov / avi
             physical_error = str(exc)
         except Exception as exc:
             physical_error = "物理破防检测异常：{}".format(type(exc).__name__)
+        physical_s = time.perf_counter() - _t_physical
 
+        _t_fusion = time.perf_counter()
         risk_score, verdict = _combined_risk(rppg_result, physical_result)
         warnings = list(getattr(rppg_result, "warnings", []) or [])
         if physical_error:
             warnings.append("物理破防未完成：{}".format(physical_error))
+
+        pipeline_steps = _build_pipeline(
+            rppg_result,
+            physical_result,
+            physical_s,
+            time.perf_counter() - _t_fusion,
+            risk_score,
+            verdict,
+        )
 
         physical_payload = None
         if physical_result is not None:
@@ -603,6 +658,7 @@ async def detect_video(file: UploadFile = File(..., description="mp4 / mov / avi
             ),
             physical=physical_payload,
             signal=_signal_payload(rppg_result),
+            pipeline_steps=pipeline_steps,
             warnings=warnings,
         )
         _persist_detection(file.filename or "", response)

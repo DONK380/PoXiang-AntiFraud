@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onActivated, onMounted, ref } from "vue";
+import { computed, onActivated, onMounted, onUnmounted, reactive, ref } from "vue";
 import { useRouter } from "vue-router";
 import ReportModal from "../components/ReportModal.vue";
 import { loadState, saveState, clearState } from "../composables/usePersist";
@@ -18,6 +18,140 @@ const reportHash = ref("");
 const sealing = ref(false);
 const toast = ref("");
 const dragging = ref(false);
+
+
+/* ---------------- 解析流水线可视化 ---------------- */
+const PIPELINE_NAMES = [
+  "视频解码与预处理",
+  "抽帧与人脸 ROI 定位",
+  "rPPG 生理信号提取",
+  "MediaPipe 物理破防扫描",
+  "多模态加权融合与结论"
+];
+
+const pipeline = reactive({
+  active: false,
+  done: false,
+  elapsedMs: 0,
+  estimateMs: 12000,
+  steps: PIPELINE_NAMES.map((name, i) => ({ id: i + 1, name, ms: 0, detail: "", status: "pending" })),
+  logs: []
+});
+let pipelineTimer = null;
+let pipelineStart = 0;
+
+function pipelineLog(text) {
+  const t = ((Date.now() - pipelineStart) / 1000).toFixed(1);
+  pipeline.logs.push(`[${t.padStart(5, "0")}s] ${text}`);
+  if (pipeline.logs.length > 40) pipeline.logs.shift();
+}
+
+function startPipeline() {
+  stopPipelineTimer();
+  pipeline.active = true;
+  pipeline.done = false;
+  pipeline.elapsedMs = 0;
+  pipeline.logs = [];
+  pipeline.steps = PIPELINE_NAMES.map((name, i) => ({ id: i + 1, name, ms: 0, detail: "", status: "pending" }));
+  pipelineStart = Date.now();
+  pipelineLog("开始解析视频，截取前 15 秒核心片段");
+  pipeline.steps[0].status = "running";
+  pipelineTimer = setInterval(() => {
+    pipeline.elapsedMs = Date.now() - pipelineStart;
+    const ratio = Math.min(0.95, pipeline.elapsedMs / Math.max(4000, pipeline.estimateMs));
+    const activeIdx = Math.min(4, Math.floor(ratio * 5));
+    pipeline.steps.forEach((step, i) => {
+      if (i < activeIdx) step.status = "done";
+      else if (i === activeIdx) step.status = "running";
+    });
+    if (activeIdx >= 1 && !pipeline.logs.some((l) => l.includes("ROI"))) pipelineLog("OpenCV 抽帧完成，定位额头 / 双颊 ROI");
+    if (activeIdx >= 2 && !pipeline.logs.some((l) => l.includes("带通"))) pipelineLog("0.7–3.5 Hz 带通滤波，FFT 提取心率峰值");
+    if (activeIdx >= 3 && !pipeline.logs.some((l) => l.includes("MediaPipe"))) pipelineLog("MediaPipe 逐帧扫描关键点与遮挡");
+    if (activeIdx >= 4 && !pipeline.logs.some((l) => l.includes("加权"))) pipelineLog("物理 70% + 信号质量 30% 加权融合");
+  }, 400);
+}
+
+function stopPipelineTimer() {
+  if (pipelineTimer) {
+    clearInterval(pipelineTimer);
+    pipelineTimer = null;
+  }
+}
+
+function finishPipeline(result) {
+  stopPipelineTimer();
+  pipeline.active = false;
+  pipeline.done = true;
+  const steps = result?.pipeline_steps || [];
+  if (steps.length) {
+    pipeline.steps = steps.map((s) => ({ ...s, status: "done" }));
+    const total = steps.reduce((acc, s) => acc + s.ms, 0);
+    pipeline.elapsedMs = total;
+    pipeline.estimateMs = Math.max(4000, total);
+  } else {
+    pipeline.steps.forEach((s) => (s.status = "done"));
+  }
+  pipelineLog(`解析完成，共 ${pipeline.steps.length} 步`);
+}
+
+/* ---------------- 主动物理破防挑战 ---------------- */
+const CHALLENGE_ACTIONS = [
+  { id: "nose", title: "捏鼻子 / 按压鼻梁", desc: "观察鼻梁阴影与手指边缘是否穿模、糊成一团。" },
+  { id: "palm", title: "手掌遮脸晃动", desc: "观察 AI 换脸是否瞬间掉帧、闪现原脸或五官扭曲。" },
+  { id: "side", title: "大角度侧头（≥45°）", desc: "观察下颌线与耳部轮廓是否出现锯齿或贴图脱落。" },
+  { id: "mouth", title: "快速张嘴/眨眼 + 强光扫脸", desc: "检验面部反光与口腔内部是否自然。" }
+];
+
+const challenge = reactive({
+  checked: [],
+  verdict: "",
+  phrase: ""
+});
+
+const PHRASES = [
+  "请用左手捏住鼻子，同时向右转头 45 度，说一句「今天天气不错」。",
+  "请用手掌快速遮住半张脸再移开，连续做三次。",
+  "请把脸贴近镜头，张嘴并眨两下眼，然后慢慢向左转头。",
+  "请用手比一个数字 3 放在鼻梁前，保持三秒不要动。",
+  "请用强光（手机手电筒）从左到右扫过面部，同时说「我是本人」。"
+];
+
+function toggleChallenge(id) {
+  const idx = challenge.checked.indexOf(id);
+  if (idx >= 0) challenge.checked.splice(idx, 1);
+  else challenge.checked.push(id);
+}
+
+async function randomPhrase() {
+  const pick = PHRASES[Math.floor(Math.random() * PHRASES.length)];
+  challenge.phrase = pick;
+  try {
+    await navigator.clipboard.writeText(pick);
+    toast.value = "破防口令已生成并复制";
+  } catch (err) {
+    toast.value = "破防口令已生成（复制失败，请手动选中）";
+  }
+  setTimeout(() => (toast.value = ""), 2200);
+}
+
+const challengeVerdictText = computed(() => {
+  if (challenge.verdict === "refuse") return "对方拒绝配合 —— 典型换脸特征";
+  if (challenge.verdict === "artifact") return "出现穿模伪影 —— 高度疑似合成";
+  if (challenge.verdict === "pass") return "动作自然通过 —— 支持真人判断";
+  return "";
+});
+
+const pipelineProgress = computed(() =>
+  pipeline.done ? 100 : Math.min(95, Math.round((pipeline.elapsedMs / Math.max(4000, pipeline.estimateMs)) * 100))
+);
+
+const effectiveRisk = computed(() => {
+  const base = result.value?.risk_score ?? 0;
+  if (challenge.verdict === "artifact") return Math.max(base, 85);
+  if (challenge.verdict === "refuse") return Math.max(base, 70);
+  return base;
+});
+
 
 const canRun = computed(() => !!file.value && !loading.value);
 
@@ -64,6 +198,7 @@ async function detect() {
   error.value = "";
   result.value = null;
   stage.value = "上传并解码视频…";
+  startPipeline();
 
   const body = new FormData();
   body.append("file", file.value);
@@ -77,12 +212,15 @@ async function detect() {
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
     result.value = data;
+    finishPipeline(data);
     saveState("liveness.result", data);
     stage.value = "";
     loadHistory();
   } catch (err) {
     error.value = err.message || String(err);
     stage.value = "";
+    stopPipelineTimer();
+    pipelineLog("解析失败：" + (err.message || err));
   } finally {
     clearTimeout(timer);
     loading.value = false;
@@ -117,7 +255,9 @@ async function sealToEvidence() {
       content: [
         `视频 ${fileName.value || r.request_id} 综合风险 ${r.risk_score}（${r.verdict}）`,
         `心率 ${r.liveness.bpm} BPM，SNR ${r.liveness.snr_db} dB，信号质量 ${(r.liveness.quality * 100).toFixed(0)}%`,
-        `物理破防：${r.physical ? r.physical.verdict : "未取得结果"}`
+        `物理破防：${r.physical ? r.physical.verdict : "未取得结果"}`,
+        challenge.verdict ? `人工挑战：${challengeVerdictText.value}` : "人工挑战：未执行",
+        `综合风险（含人工复核）：${effectiveRisk.value}`
       ].join("；"),
       operator: "analyst-01"
     };
@@ -277,6 +417,10 @@ onMounted(() => {
 onActivated(() => {
   loadHistory();
 });
+
+onUnmounted(() => {
+  stopPipelineTimer();
+});
 </script>
 
 <template>
@@ -342,12 +486,34 @@ onActivated(() => {
         正在分析，首次运行需要加载 MediaPipe 模型…
       </div>
 
+      <div v-if="pipeline.active || pipeline.done" class="pipeline">
+        <div class="pipe-head">
+          <span class="pipe-title">实时解析流水线</span>
+          <span class="mono dim">{{ (pipeline.elapsedMs / 1000).toFixed(1) }} s</span>
+        </div>
+        <div class="pipe-bar"><div :style="{ width: pipelineProgress + '%' }"></div></div>
+        <div class="pipe-steps">
+          <div v-for="step in pipeline.steps" :key="step.id" class="pipe-step" :class="step.status">
+            <span class="lamp"></span>
+            <span class="idx">{{ String(step.id).padStart(2, "0") }}</span>
+            <span class="name">{{ step.name }}</span>
+            <span class="ms">{{ step.ms ? step.ms + " ms" : "" }}</span>
+          </div>
+        </div>
+        <div class="log pipe-log">
+          <div v-for="(line, i) in pipeline.logs" :key="i">{{ line }}</div>
+        </div>
+      </div>
+
       <template v-if="result">
         <div v-if="plain" class="verdict" :class="plain.tone">
           <div class="v-icon">{{ plain.icon }}</div>
           <div>
             <div class="v-title">{{ plain.title }}</div>
             <p class="v-text">{{ plain.text }}</p>
+            <p v-if="challengeVerdictText" class="v-extra">
+              人工挑战：{{ challengeVerdictText }} · 建议风险 {{ effectiveRisk }}
+            </p>
           </div>
         </div>
 
@@ -363,7 +529,7 @@ onActivated(() => {
 
         <div style="display: flex; align-items: baseline; gap: 12px">
           <div class="kpi-value" style="font-size: 40px; color: riskColor">
-            {{ result.risk_score }}
+            {{ effectiveRisk }}
           </div>
           <div>
             <div class="tag" :class="riskTag">{{ result.verdict }}</div>
@@ -486,6 +652,62 @@ onActivated(() => {
         </p>
       </template>
     </div>
+  </div>
+
+  <div class="panel">
+    <h2>主动物理破防挑战流程（反 AI 换脸实战指引）</h2>
+    <p class="muted" style="margin-top: 6px">
+      视频里看到的不一定是真的。让对方现场完成下列随机动作，实时观察是否穿模、掉帧或五官扭曲；
+      勾选已执行的动作，并记录对方表现，结论会同步到上方风险提示与举证内容。
+    </p>
+
+    <div class="grid four" style="margin-top: 14px">
+      <div
+        v-for="action in CHALLENGE_ACTIONS"
+        :key="action.id"
+        class="challenge-card"
+        :class="{ on: challenge.checked.includes(action.id) }"
+        @click="toggleChallenge(action.id)"
+      >
+        <div class="chk">{{ challenge.checked.includes(action.id) ? "✓" : "" }}</div>
+        <h3>{{ action.title }}</h3>
+        <p>{{ action.desc }}</p>
+      </div>
+    </div>
+
+    <div class="phrase-row">
+      <button class="btn" @click="randomPhrase">🎲 随机生成破防口令</button>
+      <input :value="challenge.phrase" readonly placeholder="点击生成一条随机口令，已自动复制到剪贴板" />
+    </div>
+
+    <label class="field" style="margin-top: 14px">对方表现</label>
+    <div class="verdict-opts">
+      <button
+        class="opt"
+        :class="{ active: challenge.verdict === 'refuse', red: challenge.verdict === 'refuse' }"
+        @click="challenge.verdict = 'refuse'"
+      >
+        对方拒绝配合
+      </button>
+      <button
+        class="opt"
+        :class="{ active: challenge.verdict === 'artifact', red: challenge.verdict === 'artifact' }"
+        @click="challenge.verdict = 'artifact'"
+      >
+        出现穿模伪影
+      </button>
+      <button
+        class="opt"
+        :class="{ active: challenge.verdict === 'pass', green: challenge.verdict === 'pass' }"
+        @click="challenge.verdict = 'pass'"
+      >
+        动作自然通过
+      </button>
+    </div>
+
+    <p v-if="challengeVerdictText" class="notice" :class="{ error: challenge.verdict !== 'pass' }" style="margin-top: 12px">
+      {{ challengeVerdictText }} · 当前建议风险 {{ effectiveRisk }}（已联动举证内容）
+    </p>
   </div>
 
   <div class="panel">
@@ -633,4 +855,197 @@ onActivated(() => {
   text-align: right;
   font-family: var(--mono);
 }
+
+.pipeline {
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  background: #060d18;
+  padding: 14px;
+  margin-bottom: 16px;
+}
+
+.pipe-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 8px;
+}
+
+.pipe-title {
+  font-size: 13px;
+  letter-spacing: 1px;
+  color: var(--cyan);
+  font-family: var(--mono);
+}
+
+.pipe-bar {
+  height: 6px;
+  border-radius: 999px;
+  background: #0f172a;
+  overflow: hidden;
+}
+
+.pipe-bar > div {
+  height: 100%;
+  background: linear-gradient(90deg, var(--cyan), #67e8f9);
+  transition: width 0.4s ease;
+}
+
+.pipe-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 10px 0;
+}
+
+.pipe-step {
+  display: grid;
+  grid-template-columns: 14px 26px 1fr auto;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--dim);
+  padding: 3px 0;
+}
+
+.pipe-step .lamp {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #1e2a44;
+  display: inline-block;
+}
+
+.pipe-step.running {
+  color: var(--text);
+}
+
+.pipe-step.running .lamp {
+  background: var(--amber);
+  box-shadow: 0 0 8px rgba(251, 191, 36, 0.9);
+}
+
+.pipe-step.done {
+  color: var(--muted);
+}
+
+.pipe-step.done .lamp {
+  background: var(--green);
+  box-shadow: 0 0 8px rgba(52, 211, 153, 0.7);
+}
+
+.pipe-step .ms {
+  font-family: var(--mono);
+  color: var(--cyan);
+  font-size: 11.5px;
+}
+
+.pipe-log {
+  max-height: 120px;
+  margin-top: 6px;
+}
+
+.challenge-card {
+  position: relative;
+  cursor: pointer;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 16px;
+  background: var(--panel);
+  transition: 0.16s ease;
+}
+
+.challenge-card:hover {
+  border-color: var(--border-strong);
+}
+
+.challenge-card.on {
+  border-color: rgba(34, 211, 238, 0.55);
+  background: rgba(34, 211, 238, 0.07);
+}
+
+.challenge-card .chk {
+  position: absolute;
+  top: 10px;
+  right: 12px;
+  width: 20px;
+  height: 20px;
+  border-radius: 6px;
+  border: 1px solid var(--border-strong);
+  display: grid;
+  place-items: center;
+  font-size: 12px;
+  color: var(--cyan);
+}
+
+.challenge-card.on .chk {
+  border-color: var(--cyan);
+  background: rgba(34, 211, 238, 0.15);
+}
+
+.challenge-card h3 {
+  font-size: 14px;
+  margin: 0 0 6px;
+  padding-right: 24px;
+}
+
+.challenge-card p {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.65;
+  color: var(--muted);
+}
+
+.phrase-row {
+  display: flex;
+  gap: 10px;
+  margin-top: 14px;
+  flex-wrap: wrap;
+}
+
+.phrase-row input {
+  flex: 1;
+  min-width: 240px;
+}
+
+.verdict-opts {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.opt {
+  padding: 9px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--border-strong);
+  background: #0a1322;
+  color: var(--muted);
+  cursor: pointer;
+  font-size: 13px;
+  transition: 0.16s ease;
+}
+
+.opt:hover {
+  border-color: var(--cyan);
+  color: var(--text);
+}
+
+.opt.active.red {
+  border-color: rgba(248, 113, 113, 0.6);
+  background: rgba(248, 113, 113, 0.12);
+  color: #fecaca;
+}
+
+.opt.active.green {
+  border-color: rgba(52, 211, 153, 0.6);
+  background: rgba(52, 211, 153, 0.12);
+  color: #a7f3d0;
+}
+
+.v-extra {
+  margin: 6px 0 0;
+  font-size: 12.5px;
+  color: var(--cyan);
+}
+
 </style>

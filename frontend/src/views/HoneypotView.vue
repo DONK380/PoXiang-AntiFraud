@@ -4,6 +4,7 @@ import { useRoute, useRouter } from "vue-router";
 import { modelConfig, openConfig } from "../composables/useConfig";
 import ReportModal from "../components/ReportModal.vue";
 import { loadState, saveState, clearState } from "../composables/usePersist";
+import { buildKeywords, buildScene, inferCategory as inferCategoryByText, isDirty } from "../composables/useClassify";
 
 const route = useRoute();
 const router = useRouter();
@@ -170,7 +171,7 @@ async function sealConversation() {
   }
 }
 
-const CATEGORY_BY_INTENT = [
+const CATEGORY_BY_INTENT_FALLBACK = [
   ["公检法", "冒充公检法"],
   ["客服", "冒充客服退款与理赔"],
   ["刷单", "刷单返利与兼职"],
@@ -190,8 +191,9 @@ const bestTurn = computed(() => {
 
 function inferCategory() {
   const intent = bestTurn.value?.intent || result.value?.intent || "";
-  const hit = CATEGORY_BY_INTENT.find(([word]) => intent.includes(word));
-  return hit ? hit[1] : "其他诈骗";
+  const hit = CATEGORY_BY_INTENT_FALLBACK.find(([word]) => intent.includes(word));
+  if (hit) return hit[1];
+  return inferCategoryByText(`${intent} ${messages.value.map((m) => m.content).join(" ")}`);
 }
 
 function sinkToKnowledge() {
@@ -201,15 +203,21 @@ function sinkToKnowledge() {
   const cards = allCards.value;
   const links = result.value?.entities?.links || [];
 
+  const intent = bestTurn.value?.intent || result.value?.intent || "";
+  const text = scamLines.join(" ") + " " + aiLines.join(" ");
+  const dirty = isDirty(intent);
+  const category = inferCategory();
+  const keywords = dirty
+    ? buildKeywords(text, category, 5)
+    : [...new Set([intent, ...cards, ...links])].slice(0, 5);
+
   const payload = {
-    scene: `${bestTurn.value?.intent || result.value?.intent || "新套路"}（蜜罐会话 ${sessionId.value.slice(-6)}）`,
+    scene: dirty ? buildScene(text, category) : `${intent}（蜜罐会话 ${sessionId.value.slice(-6)}）`,
     scamScript: scamLines.join("\n\n"),
     counterStrategy: aiLines.length ? aiLines[aiLines.length - 1] : "保持周旋、拖延转账，记录对方账户信息",
-    category: inferCategory(),
+    category,
     riskLevel: cards.length || links.length ? "high" : "medium",
-    keywords: [...new Set([...(bestTurn.value?.intent ? [bestTurn.value.intent] : []), ...cards, ...links])]
-      .slice(0, 8)
-      .join(",")
+    keywords: keywords.join(",")
   };
 
   saveState("kb.prefill", payload);

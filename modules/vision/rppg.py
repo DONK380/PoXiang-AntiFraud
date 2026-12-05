@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import os
 import tempfile
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Optional, Union
@@ -65,6 +66,7 @@ class RppgResult:
     truncated: bool = False
     source_duration: float = 0.0
     warnings: list = field(default_factory=list)
+    timings: dict = field(default_factory=dict)  # 分阶段耗时（秒）：decode / roi / signal
 
     def to_summary(self) -> dict:
         """可 JSON 序列化的摘要（供报告 / 日志使用）。"""
@@ -282,10 +284,14 @@ def analyze_video(
         stamps = []
         frame_idx = 0
         analyzed = 0
+        decode_s = 0.0
+        roi_s = 0.0
 
         while frame_idx < max_frames:
             try:
+                _t_read = time.perf_counter()
                 ok, frame = cap.read()
+                decode_s += time.perf_counter() - _t_read
             except Exception:  # 解码器异常（损坏帧 / 截断文件）直接收尾，用已采到的数据
                 break
             if not ok:
@@ -297,7 +303,9 @@ def analyze_video(
             analyzed += 1
             stamps.append(frame_idx / src_fps)
             try:
+                _t_roi = time.perf_counter()
                 values = _sample_frame(frame, face_cascade, roi_names)
+                roi_s += time.perf_counter() - _t_roi
             except Exception:  # 单帧处理失败（尺寸异常 / 色彩空间异常）按缺失处理
                 values = {}
             for name in roi_names:
@@ -327,6 +335,7 @@ def analyze_video(
     if face_ratio < 0.3:
         raise RppgError("人脸出现比例过低（{:.0%}），无法提取连续脉搏信号".format(face_ratio))
 
+    _t_signal = time.perf_counter()
     candidates = []
     for name in roi_names:
         series = np.asarray(roi_frames[name], dtype=np.float64)
@@ -345,6 +354,8 @@ def analyze_video(
         except RppgError:
             continue
         candidates.append({"name": name, "bpm": bpm_i, "snr": snr_i, "t": grid_i, "wave": wave})
+
+    signal_s = time.perf_counter() - _t_signal
 
     if not candidates:
         raise RppgError(
@@ -394,6 +405,13 @@ def analyze_video(
         truncated=bool(duration and duration > max_seconds + 0.1),
         source_duration=float(duration or 0.0),
         warnings=warnings,
+        timings={
+            "decode_s": round(decode_s, 4),
+            "roi_s": round(roi_s, 4),
+            "signal_s": round(signal_s, 4),
+            "frames": int(analyzed),
+            "fps": round(float(eff_fps), 1),
+        },
     )
 
 
