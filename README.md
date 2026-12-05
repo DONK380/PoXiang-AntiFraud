@@ -191,7 +191,7 @@ graph TD
 
     subgraph 智能体编排层
         API --> D1[LangGraph 状态机工作流]
-        D1 <--> D2[(ChromaDB<br/>370 条反诈话术 RAG)]
+        D1 <--> D2[(ChromaDB<br/>374 条反诈话术 RAG)]
         D1 --> D3[正则提取涉诈账号/链接]
     end
     
@@ -217,7 +217,7 @@ flowchart LR
     B2 --> C
     C -->|中高风险| D[LangGraph 蜜罐状态机]
     C -->|低风险| Z[放行并写入审计]
-    D <--> E[(ChromaDB<br/>370 条自进化库)]
+    D <--> E[(ChromaDB<br/>374 条自进化库)]
     D --> F[FastMCP 工具链]
     F --> G[Webhook 紧急告警<br/>飞书 / 钉钉 / 企微]
     F --> H[司法级 PDF 归档<br/>SHA-256 防篡改]
@@ -317,9 +317,9 @@ curl -X POST http://localhost:8080/api/v1/detect/video \
 
 | 环节 | 实现 |
 | :--- | :--- |
-| **离线语料** | `data/antifraud_kb.json`：**370 条 / 10 类**（含 40 条 AIGC 视频诈骗专项存量），字段 `id` / `title` / `content` / `category` / `scam_script` / `risk_level` / `counter_strategy` / `keywords` |
+| **离线语料** | `data/antifraud_kb.json`：**374 条 / 10 类**（含 40 条 AIGC 视频诈骗专项存量），字段 `id` / `title` / `content` / `category` / `scam_script` / `risk_level` / `counter_strategy` / `keywords` |
 | **在线检索** | ChromaDB 内存实例 + 字符 n-gram 哈希向量（不下载 embedding 模型、不产生 `chroma_db/`）；同一份语料经 ETL 落入 `antifraud_kb` 供统计与清洗 |
-| **新套路沉淀** | 蜜罐页「沉淀上链」与观测台「知识飞轮」：一键从会话提炼 → 写入内存集合与 `antifraud_kb`（热更新，下一次检索即命中）→ 可导出 |
+| **新套路沉淀** | 蜜罐页「沉淀上链」与观测台「知识飞轮」：一键从会话提炼 → 按场景与话术自动归入 10 个标准类目（不接受「未分类」这种兜底写法）→ 写入内存集合与 `antifraud_kb`（热更新，下一次检索即命中）→ 可导出 |
 | **联网采集** | 飞轮页「🌐 一键联网采集」或 `POST /api/v1/kb/web-harvest`：检索最新视频诈骗新闻 → 规则/LLM 结构化 → 去重入库 → RAG 热更新；网络受限自动降级内置扩展池 |
 | **定时进化** | `.github/workflows/kb_auto_harvest.yml`：每周一自动采集 → ETL 清洗 → `validate_kb.py` 校验 → 有新增则回写 `main` 并触发魔搭同步 |
 | **持续演进** | `.github/workflows/ci_and_evolve.yml`：push 与每周一定时触发，自动校验 JSON 结构与去重并执行 `pytest` |
@@ -356,7 +356,7 @@ PoXiang-AntiFraud/
 │   ├── package.json              # 依赖与构建脚本
 │   └── dist/                     # 构建产物（gitignore，镜像内由 node 阶段生成）
 ├── Dockerfile                    # 两阶段：node 构建前端 → python 运行 + 模型预置
-├── docker-compose.yml            # 单机编排：poxiang-api(8080→7860)
+├── docker-compose.yml            # 单容器编排：api(8080→7860)，容器名 poxiang-api
 ├── .dockerignore                 # 构建上下文瘦身（排除密钥 / 缓存）
 ├── k8s/                          # 生产清单（已通过 kubeconform -strict）
 │   ├── deployment.yaml           # 2 副本、资源配额、/health 探针、Secret 注入
@@ -367,7 +367,7 @@ PoXiang-AntiFraud/
 ├── data/
 │   ├── samples/                  # 视频对照样本：2 正常 + 6 异常（单个 0.2–2.1MB）
 │   │   └── images/               # 图片对照样本：正常照片 / PS 回单 / AI 人脸 / 假通缉令
-│   ├── antifraud_kb.json         # 370 条反诈语料源文件（含 40 条 AIGC 视频专项）
+│   ├── antifraud_kb.json         # 374 条反诈语料源文件（含 40 条 AIGC 视频专项）
 │   └── poxiang.db                # 运行时 SQLite（gitignore）
 ├── scripts/
 │   ├── clean_and_seed_db.py      # 清洗 + 入库（去重 / 修分类 / 标准化风险）
@@ -466,12 +466,12 @@ cd PoXiang-AntiFraud
 docker compose up -d --build
 ```
 
-跑起来之后你会得到两个服务：
+跑起来之后你会得到三个入口，都在同一个容器、同一个端口上：
 
 | 访问地址 | 内容 | 说明 |
 | :--- | :--- | :--- |
 | <http://localhost:8080> | Vue 全栈界面 | 总览 / 活体鉴伪 / 蜜罐 / 举证 / 观测台 |
-| <http://localhost:8080/docs> | FastAPI Swagger | 四个接口可直接 Try it out |
+| <http://localhost:8080/docs> | FastAPI Swagger | 全部接口可直接 Try it out |
 | <http://localhost:8080/health> | 健康检查 | 版本、CPU / 内存、知识库条数、模块状态 |
 
 **耗时预期**：首次构建 3–8 分钟（要下载约 1.5GB 的 Python 依赖），之后每次启动 20 秒左右。
@@ -541,9 +541,9 @@ docker compose up -d --build
 
 这条命令做了三件事：
 
-1. **`--build`**：按 `Dockerfile` 构建镜像——装 Linux 图形库 → 装 Python 依赖 → 拷入代码
-2. **建网络**：创建一个内部网络，让 api 和 web 两个容器能互相访问
-3. **按依赖启动**：先起 `poxiang-api`，等它的健康检查通过，再起 `poxiang-web`
+1. **`--build`**：两阶段构建镜像 —— node 阶段编译 Vue 前端，python 阶段装图形库与 Python 依赖、预置 11MB MediaPipe 模型，最后把前端产物和代码一起拷进去
+2. **建容器**：只起一个服务 `api`（容器名 `poxiang-api`），Vue 静态站点与 FastAPI 由同一个 uvicorn 提供，同源、无跨域
+3. **等健康检查**：`/health` 探针通过前状态是 `starting`，通过后转 `healthy`，宿主机 `8080` 映射到容器内 `7860`
 
 `-d` 表示后台运行。**不加 `-d` 会把日志一直刷在终端里**，看起来像卡住，其实是在正常运行——面试演示时建议加 `-d`。
 
@@ -551,7 +551,6 @@ docker compose up -d --build
 
 ```
 ✔ Container poxiang-api  Healthy
-✔ Container poxiang-web  Started
 ```
 
 ---
@@ -566,10 +565,10 @@ docker compose ps
 
 ```
 NAME            STATUS                    PORTS
-poxiang-api-1   Up 25 seconds (healthy)   0.0.0.0:8080->7860/tcp
+poxiang-api     Up 25 seconds (healthy)   0.0.0.0:8080->7860/tcp
 ```
 
-两行都要是 `Up ... (healthy)`：
+状态要是 `Up ... (healthy)`：
 
 - `starting` → 还在初始化，等 10 秒再看
 - `restarting` 或 `unhealthy` → 起不来，进第二步看日志
@@ -583,7 +582,7 @@ curl http://localhost:8080/health
 期望的关键字段：
 
 ```json
-{"status":"ok","version":"5.0.0","kb":{"documents":370,"categories":10}}
+{"status":"ok","version":"5.1.0","kb":{"documents":374,"categories":10}}
 ```
 
 **第三步：看界面**
@@ -594,7 +593,6 @@ curl http://localhost:8080/health
 
 ```bash
 docker compose logs --tail 50 api
-docker compose logs --tail 50 web
 ```
 
 ---
@@ -602,7 +600,7 @@ docker compose logs --tail 50 web
 ### 5. 演示路径
 
 部署成功后就该看效果了，按顶部 [🎬 三分钟演示路径](#-三分钟演示路径) 走一遍即可——
-六步覆盖视频鉴伪、蜜罐反制、知识沉淀、PDF 举证和 Swagger。
+七步覆盖视频鉴伪、蜜罐反制、知识沉淀、PDF 举证和 Swagger。
 
 ---
 
@@ -623,7 +621,7 @@ docker compose logs --tail 50 web
 
 ### 7. 部署到云服务器（进阶）
 
-#### 8.1 单机部署（最简单）
+#### 7.1 单机部署（最简单）
 
 以 Ubuntu 22.04 云主机为例：
 
@@ -640,9 +638,9 @@ docker compose up -d --build
 
 在云厂商控制台的**安全组**里放行 `8080`（Vue + API 同源），然后用 `http://公网IP:8080` 访问。
 
-> **安全提醒**：8000 的 API 没有任何鉴权，直接暴露公网等于把算力借给别人。生产环境建议只开 80/443，用 Nginx 反代 + HTTPS，API 仅内网可达；或加一层 API Key 校验。
+> **安全提醒**：8080 上的 API 没有任何鉴权，直接暴露公网等于把算力借给别人。生产环境建议只开 80/443，用 Nginx 反代 + HTTPS，API 仅内网可达；或加一层 API Key 校验。
 
-#### 8.2 Kubernetes
+#### 7.2 Kubernetes
 
 前置条件：一个可用集群、`kubectl`、`metrics-server`（HPA 依赖它采集 CPU）、镜像已推送到你的 registry。
 
@@ -665,10 +663,10 @@ kubectl get hpa poxiang-api -w
 | 副本 | 常态 **2**，CPU 利用率 > **70%** 扩容，上限 **6** |
 | 探针 | `startupProbe` / `readinessProbe` / `livenessProbe` 均打 `/health` |
 | 资源 | requests `250m / 512Mi`，limits `2000m / 2Gi`（视频鉴伪是纯 CPU 密集型：1 核约 40s，2 核约 5s） |
-| 镜像 | `ghcr.io/donk380/poxiang-antifraud:5.0.0`（CI 目前只做构建验证，推送步骤已在工作流中预留注释） |
+| 镜像 | `ghcr.io/donk380/poxiang-antifraud:5.1.0`（CI 目前只做构建验证，推送步骤已在工作流中预留注释） |
 
 > 即使没创建 Secret，Pod 也能正常启动（`optional: true`），自动降级为演示模式，不会 CrashLoopBackOff。
-> 构建上下文由 `.dockerignore` 瘦身，`.env` / 测试视频 / 模型文件不会进入镜像层。
+> 构建上下文由 `.dockerignore` 瘦身：`.env`、本地检材视频、本地模型缓存、`frontend/node_modules` 都不会送进构建上下文；镜像内的 11MB MediaPipe 模型由构建期 `prefetch_models.py` 单独下载。仓库自带的演示样本 `data/samples/` 例外放行，因为演示路径要直接用到它们。
 >
 > **验证边界（如实说明）**：`k8s/` 三份清单的字段与 API 版本已通过 YAML 解析与人工核对，**尚未在真实 K8s 集群 apply 过**（HPA 需要 metrics-server，本项目未做集群联调）。本地实际运行的是 `docker compose`，即单机容器编排；K8s 部分定位为「可直接部署的生产清单」。
 
@@ -694,7 +692,9 @@ lsof -i :8080                    # macOS / Linux
 要么停掉占用进程，要么改 `docker-compose.yml` 里的端口映射（例如 `"18080:7860"`），访问地址相应变成 `localhost:18080`。
 
 #### Q3：第一次上传视频等了很久
-MediaPipe 需要两个 `.task` 模型（约 11MB），首次请求下载到命名卷 `poxiang-models`，网络好时几秒，慢时可能超过 1 分钟。**之后不会重复下载**，`docker compose down` 再重建容器也保留。
+正常情况下不该等。11MB 的两个 MediaPipe `.task` 模型在**镜像构建阶段**已由 `scripts/prefetch_models.py` 预置到 `/app/models`，容器一启动就能用，首帧鉴伪约 4 秒。命名卷 `poxiang-models` 首次创建时从镜像继承这些文件，`docker compose down` 后重建也不重下。
+
+只有一种情况会慢：构建时网络不通，预置步骤降级跳过，首次请求就退回现场下载（可能超过 1 分钟）。这时重新 `docker compose build` 一次，让模型进镜像即可。
 
 #### Q4：页面空白或样式丢失
 通常是浏览器缓存了旧版 `index.html`，而它引用的 assets 已被新构建替换。按 `Ctrl + F5` 强刷，或用无痕窗口打开；确认容器已加载最新镜像。
@@ -712,7 +712,7 @@ docker pull python:3.11-slim
 能。不填 Key 时自动进入演示模式：RAG 检索 + 模板化反制话术 + 模拟告警，全链路可走通，只是不会真调用大模型。
 
 #### Q7：容器起来了，但 `docker compose ps` 一直 `starting`
-首次启动时 api 要初始化 ChromaDB（约 0.4 秒灌 360 条向量）并加载 MediaPipe，通常 30 秒内转 healthy。超过 2 分钟仍是 `starting`，看 `docker compose logs api` 是否有 Python 异常。
+首次启动时 api 要初始化 ChromaDB（约 0.4 秒灌 374 条向量）并加载 MediaPipe，通常 30 秒内转 healthy。超过 2 分钟仍是 `starting`，看 `docker compose logs api` 是否有 Python 异常。
 
 ---
 
@@ -725,12 +725,12 @@ docker pull python:3.11-slim
 | rPPG 频谱分析 | 12 s / 144 帧 / 768×432 | **1.26 s** | Haar 检测 + 三块 ROI 独立 FFT |
 | 物理破防检测 | 12 s / 144 帧 @ 12 FPS | **86.2 s**（Windows）/ **≈2.7 s**（Linux 容器） | MediaPipe 1.3 CPU delegate 平台差异显著 |
 | FastAPI 视频鉴伪 | 12 s 视频，HTTP 全链路 | **86.7 s**（Windows）/ **4.0 s**（Linux 容器） | 线上容器口径约 4 s |
-| 知识库加载 | 370 条灌入 Chroma 内存 | **0.45 s** | 仅 `get_store()`；全模块导入另计 7.6 s |
-| 冷启动常驻内存 | 核心模块 + 370 条知识库 | **313.4 MB**（解释器基线 25.2 MB，增量 288.2 MB） | `psutil` 读 RSS |
+| 知识库加载 | 374 条灌入 Chroma 内存 | **0.45 s** | 仅 `get_store()`；全模块导入另计 7.6 s |
+| 冷启动常驻内存 | 核心模块 + 374 条知识库 | **313.4 MB**（解释器基线 25.2 MB，增量 288.2 MB） | `psutil` 读 RSS |
 | 威胁情报校验 | 单次 MCP `tools/call` | **23 ms** | 真 MCP 内存传输 |
 | 司法级 PDF 生成 | 六章节 / 2 页 | **31–46 ms** | reportlab + SHA-256，约 6.6 KB |
 | FastAPI 蜜罐对话 | 单轮，RAG 模板兜底 | **0.2 s** | 意图识别 + 检索 + 情报提取 |
-| 全量测试 | **10** 个用例（Streamlit 已移除） | **8.6 s** | `pytest tests -q` |
+| 全量测试 | **13** 个用例 | **7.9 s** | `pytest tests -q` |
 
 > 长视频策略：超过 15 秒自动截取前 15 秒；rPPG 保持原帧率，MediaPipe 按 12 FPS 抽帧。
 > Windows 与 Linux 相差约 30 倍，原因是 MediaPipe Python wheel 在 Windows 上未走 XNNPACK 加速路径；线上容器（Ubuntu + python:3.11-slim）实测 4.0 s。
@@ -771,7 +771,8 @@ python scripts/run_benchmark.py --skip-video  # 只跑内存与抽取（约 20 �
 - [x] **v2.0**：接入真实 OpenCV + SciPy rPPG 频谱分析与 MediaPipe 物理破防检测
 - [x] **v3.0**：接入 ChromaDB RAG 知识库、LangGraph 蜜罐状态机与 FastMCP 外部工具链
 - [x] **v4.0**：结构化反诈库（后扩充至 360 条）、RAG 自进化飞轮、CI 自动校验、开源文档与效果截图
-- [x] **v5.0**：FastAPI 微服务层（Swagger）、Docker 多服务编排、K8s Deployment/Service/HPA（2–6 副本）、CI 镜像构建验证
+- [x] **v5.0**：FastAPI 微服务层（Swagger）、Docker 单容器编排（Vue 3 与 FastAPI 同源托管）、K8s Deployment/Service/HPA（2–6 副本）、CI 镜像构建验证
+- [x] **v5.1**：内置视频 / 图片双样本库、涉诈实体提取、场景随机、举证预填、三步式主动破防、照片与涉诈截图鉴伪（ELA + EXIF + 频域）、检索匹配度排序与分类强约束
 
 ---
 
@@ -781,7 +782,7 @@ python scripts/run_benchmark.py --skip-video  # 只跑内存与抽取（约 20 �
 
 | 项 | 现状 | 影响 |
 | :--- | :--- | :--- |
-| 检索后端 | 进程内嵌入式 ChromaDB，重启回到 370 条 JSON 基线 | 多副本之间不共享新增条目，属于单机边界 |
+| 检索后端 | 进程内嵌入式 ChromaDB，重启回到 374 条 JSON 基线 | 多副本之间不共享新增条目，属于单机边界 |
 | K8s | 清单通过 `kubeconform -strict` 静态校验，**未在真实集群 apply** | HPA 未经真实压测，属「生产清单就绪」而非「已验证」 |
 | 并发 | uvicorn 单 worker + CPU 密集推理 | 2 核下单容器约 3–5 路并发鉴伪即打满 |
 | 鉴权 | API 无鉴权 | 公网部署需自行加网关 / Basic Auth |
