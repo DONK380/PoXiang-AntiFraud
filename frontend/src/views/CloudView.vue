@@ -153,11 +153,24 @@ const searching = ref(false);
 const flywheelMsg = ref("");
 const evolving = ref(false);
 
+const KB_CATEGORIES = [
+  "冒充公检法",
+  "冒充客服退款与理赔",
+  "刷单返利与兼职",
+  "AI换脸与拟声冒充",
+  "冒充老板与财务转账",
+  "屏幕共享与远程控制",
+  "杀猪盘与虚假投资",
+  "熟人借钱与换号诈骗",
+  "验证码与账户盗刷",
+  "贷款征信与校园贷"
+];
+
 const evolve = reactive({
   scene: "",
   scam_script: "",
   counter_strategy: "",
-  category: "未分类",
+  category: "冒充公检法",
   risk_level: "high",
   keywords: ""
 });
@@ -269,7 +282,7 @@ function applyPrefill(payload) {
   evolve.scene = payload.scene || "";
   evolve.scam_script = payload.scamScript || "";
   evolve.counter_strategy = payload.counterStrategy || "";
-  evolve.category = payload.category || "未分类";
+  evolve.category = KB_CATEGORIES.includes(payload.category) ? payload.category : "冒充公检法";
   evolve.risk_level = payload.riskLevel || "high";
   evolve.keywords = payload.keywords || "";
   flywheelMsg.value = "已从蜜罐会话带入，确认内容后点「沉淀进知识库」";
@@ -328,11 +341,16 @@ async function submitEvolve() {
   evolving.value = true;
   flywheelMsg.value = "";
   try {
+    const declared = evolve.category.trim();
+    const category = KB_CATEGORIES.includes(declared)
+      ? declared
+      : inferCategory(`${evolve.scene} ${evolve.scam_script}`);
+
     const body = {
       scene: evolve.scene.trim(),
       scam_script: evolve.scam_script.trim(),
       counter_strategy: evolve.counter_strategy.trim(),
-      category: evolve.category.trim() || "未分类",
+      category,
       risk_level: evolve.risk_level,
       keywords: evolve.keywords
         .split(/[,，\s]+/)
@@ -571,8 +589,8 @@ onMounted(() => {
         <label class="field">语义检索（字符 n-gram 向量 + 词法回退）</label>
         <div style="display: flex; gap: 8px">
           <input v-model="searchQuery" placeholder="冒充公检法 / 刷单返利 / 杀猪盘" @keydown.enter="doSearch" />
-          <button class="btn primary" :disabled="searching" @click="doSearch">
-            {{ searching ? "检索中…" : "检索" }}
+          <button class="btn primary search-btn" :disabled="searching" @click="doSearch">
+            {{ searching ? "检索中" : "检索" }}
           </button>
         </div>
 
@@ -615,7 +633,9 @@ onMounted(() => {
         <textarea v-model="evolve.scam_script" placeholder="诈骗话术原文" style="margin-top: 8px"></textarea>
         <textarea v-model="evolve.counter_strategy" placeholder="反制策略" style="margin-top: 8px"></textarea>
         <div class="grid two" style="gap: 8px; margin-top: 8px">
-          <input v-model="evolve.category" placeholder="分类" />
+          <select v-model="evolve.category">
+            <option v-for="c in KB_CATEGORIES" :key="c" :value="c">{{ c }}</option>
+          </select>
           <select v-model="evolve.risk_level">
             <option value="high">高风险</option>
             <option value="medium">中风险</option>
@@ -651,11 +671,17 @@ onMounted(() => {
   background: #0a1322;
 }
 
-.hit mark {
-  background: rgba(34, 211, 238, 0.22);
-  color: #e6faff;
+.hit :deep(mark) {
+  background: rgba(56, 189, 248, 0.25);
+  color: #7dd3fc;
+  padding: 0 3px;
   border-radius: 3px;
-  padding: 0 2px;
+}
+
+.search-btn {
+  white-space: nowrap;
+  flex-shrink: 0;
+  min-width: 72px;
 }
 
 .score-badge {

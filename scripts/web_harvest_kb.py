@@ -313,7 +313,8 @@ def rule_evolve_entries(limit: int = 6) -> List[Dict[str, Any]]:
         link = rng.choice(EVOLVE_LINKS).format(rng.randint(100, 999))
         phone = "{:04d}".format(rng.randint(1000, 9999))
         script = sentence.format(account=account, amount=amount, link=link, phone=phone)
-        scene = "{}·{}（尾号 {}）".format(tpl["base"], label, re.sub(r"\D", "", account)[-4:])
+        # 用「场景·变体」命名（如「屏幕共享版」「二次转账版」），不再拼机械尾号
+        scene = "{}·{}".format(tpl["base"], label)
         items.append(
             {
                 "title": scene,

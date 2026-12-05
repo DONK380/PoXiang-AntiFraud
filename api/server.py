@@ -44,6 +44,7 @@ from sqlalchemy import func
 from api.database import SessionLocal, init_db, ping as db_ping
 from api.models import AntifraudKB, HoneypotLog, JudicialEvidence, VideoDetection
 from modules.agent import honeypot_graph, rag_store
+from modules.agent.classify import infer_category
 from modules.vision import mediapipe_check as physical_module
 from modules.vision import image_forensics as image_module
 from modules.vision import rppg as rppg_module
@@ -818,12 +819,17 @@ async def honeypot_chat(payload: ChatRequest) -> ChatResponse:
 )
 def kb_evolve(payload: KbEvolveRequest) -> KbEvolveResponse:
     """把新发现的诈骗话术写入当前进程的内存知识库，立即可被检索。"""
+    # 未分类 / 未识别 一律按话术推断，避免脏分类进知识库
+    category = (payload.category or "").strip()
+    if category in ("", "未分类", "未识别", "其他"):
+        category = infer_category("{} {}".format(payload.scene, payload.scam_script))
+
     try:
         entry = rag_store.get_store().add_entry(
             scene=payload.scene,
             scam_script=payload.scam_script,
             counter_strategy=payload.counter_strategy,
-            category=payload.category,
+            category=category,
             risk_level=payload.risk_level,
             keywords=payload.keywords,
         )
