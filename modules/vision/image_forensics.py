@@ -154,8 +154,17 @@ def _ela(img: Image.Image) -> Dict[str, Any]:
 def _face_metrics(rgb: np.ndarray) -> Dict[str, Any]:
     """人脸清晰度 / 背景清晰度 / 高频能量 / 肤色与背景色差。"""
     gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
-    cascade = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
-    faces = cascade.detectMultiScale(gray, 1.1, 5, minSize=(60, 60)) if not gray.size == 0 else []
+
+    # OpenCV 5 的 headless 包移除了 CascadeClassifier，这里做能力检测后优雅降级
+    faces = []
+    cascade = None
+    if hasattr(cv2, "CascadeClassifier"):
+        try:
+            cascade = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
+        except Exception:
+            cascade = None
+    if cascade is not None and not cascade.empty() and gray.size:
+        faces = cascade.detectMultiScale(gray, 1.1, 5, minSize=(60, 60))
 
     hf_ratio = 0.0
     try:
@@ -171,6 +180,7 @@ def _face_metrics(rgb: np.ndarray) -> Dict[str, Any]:
         pass
 
     if len(faces) == 0:
+        issues = [] if cascade is not None else ["当前 OpenCV 缺少级联分类器，未做面部指标计算"]
         return {
             "count": 0,
             "sharpness_face": None,
@@ -178,7 +188,7 @@ def _face_metrics(rgb: np.ndarray) -> Dict[str, Any]:
             "blur_gap": None,
             "hf_ratio": round(hf_ratio, 4),
             "color_shift": None,
-            "issues": [],
+            "issues": issues,
         }
 
     x, y, fw, fh = max(faces, key=lambda b: int(b[2]) * int(b[3]))
