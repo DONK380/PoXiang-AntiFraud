@@ -45,6 +45,7 @@ from api.database import SessionLocal, init_db, ping as db_ping
 from api.models import AntifraudKB, HoneypotLog, JudicialEvidence, VideoDetection
 from modules.agent import honeypot_graph, rag_store
 from modules.vision import mediapipe_check as physical_module
+from modules.vision import image_forensics as image_module
 from modules.vision import rppg as rppg_module
 
 ENGINE_VERSION = "5.0.0"
@@ -70,6 +71,9 @@ SAMPLES_DIR = next((d for d in _SAMPLE_CANDIDATES if d.is_dir()), PROJECT_ROOT /
 SAMPLE_MANIFEST = SAMPLES_DIR / "manifest.json"
 
 ALLOWED_SUFFIXES = {".mp4", ".mov", ".avi", ".mkv", ".webm"}
+IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
+IMAGES_DIR = SAMPLES_DIR / "images"
+MAX_IMAGE_BYTES = 20 * 1024 * 1024
 MAX_UPLOAD_BYTES = 500 * 1024 * 1024  # 与 Streamlit 侧 maxUploadSize 保持一致
 
 # 最近一次数据清洗的统计（启动时自动执行，也可由 /api/v1/kb/clean 触发）
@@ -492,6 +496,26 @@ def _combined_risk(liveness, physical) -> tuple:
     return round(risk, 1), verdict
 
 
+def _save_image_upload(upload: UploadFile) -> Path:
+    suffix = Path(upload.filename or "").suffix.lower()
+    if suffix not in IMAGE_SUFFIXES:
+        raise HTTPException(
+            status_code=415,
+            detail="不支持的图片类型：{}。请上传 {}".format(suffix or "未知", " / ".join(sorted(IMAGE_SUFFIXES))),
+        )
+    tmp = Path(tempfile.gettempdir()) / "poxiang-{}{}".format(uuid.uuid4().hex, suffix)
+    try:
+        payload = upload.file.read(MAX_IMAGE_BYTES + 1)
+        if len(payload) > MAX_IMAGE_BYTES:
+            raise HTTPException(status_code=413, detail="图片超过 20MB，请先压缩")
+        tmp.write_bytes(payload)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="图片读取失败：{}".format(exc)) from exc
+    return tmp
+
+
 def _save_upload(upload: UploadFile) -> Path:
     """把上传流落到临时文件；返回路径，调用方负责删除。"""
     suffix = Path(upload.filename or "").suffix.lower()
@@ -681,6 +705,58 @@ async def detect_video(file: UploadFile = File(..., description="mp4 / mov / avi
             path.unlink(missing_ok=True)
         except Exception:
             pass
+
+
+@app.post("/api/v1/detect/image", tags=["鉴伪"], summary="图片 / 截图鉴伪（ELA + EXIF + 边缘伪影）")
+async def detect_image(
+    file: UploadFile = File(..., description="jpg / png / webp / bmp，≤20MB"),
+    use_llm: bool = Query(False, description="配置了 OPENAI_API_KEY 时可开启图文涉诈识别"),
+) -> Dict[str, Any]:
+    """纯本地取证：ELA 热力图、EXIF 软件痕迹、人脸边缘与频域伪影，秒级返回。"""
+    request_id = "IMG-" + uuid.uuid4().hex[:10].upper()
+    started = time.time()
+    path = _save_image_upload(file)
+    try:
+        result = await run_in_threadpool(image_module.analyze_image, path, use_llm)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("图片鉴伪失败: %s", exc)
+        raise HTTPException(status_code=422, detail="图片解析失败：{}".format(exc)) from exc
+    finally:
+        try:
+            path.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+    result["request_id"] = request_id
+    result["filename"] = file.filename or ""
+    result["elapsed_ms"] = int((time.time() - started) * 1000)
+    result["engine"] = ENGINE_VERSION
+    return result
+
+
+@app.get("/api/v1/samples/images", tags=["鉴伪"], summary="图片对照样本库")
+def list_image_samples() -> Dict[str, Any]:
+    manifest = IMAGES_DIR / "manifest.json"
+    if not manifest.is_file():
+        return {"count": 0, "items": []}
+    try:
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+    except Exception as exc:
+        logger.exception("读取图片样本清单失败: %s", exc)
+        return {"count": 0, "items": [], "error": str(exc)}
+
+    items = []
+    for item in data.get("items", []):
+        path = IMAGES_DIR / str(item.get("file", ""))
+        if not path.is_file():
+            continue
+        entry = dict(item)
+        entry["url"] = "/samples/images/{}".format(path.name)
+        entry.setdefault("size_kb", round(path.stat().st_size / 1024, 1))
+        items.append(entry)
+    return {"count": len(items), "items": items}
 
 
 @app.post(

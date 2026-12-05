@@ -1,0 +1,37 @@
+{
+  "count": 4,
+  "items": [
+    {
+      "id": "normal-photo",
+      "file": "01_normal_photo.jpg",
+      "name": "正常实拍照片",
+      "expect": "低风险",
+      "desc": "带相机 EXIF 的真人照片（实测 8 分），作为其余三张的对照基线。",
+      "size_kb": 30.3
+    },
+    {
+      "id": "ps-receipt",
+      "file": "02_ps_receipt.png",
+      "name": "PS 篡改转账截图",
+      "expect": "高风险",
+      "desc": "回单金额被裁切粘贴并调亮（实测 76 分），ELA 会亮起，元数据残留 Photoshop。",
+      "size_kb": 48.4
+    },
+    {
+      "id": "ai-face",
+      "file": "03_ai_face.jpg",
+      "name": "AI 生成 / 换脸人脸",
+      "expect": "高风险",
+      "desc": "过度磨皮 + 先降后升采样（实测 62 分），高频细节丢失，EXIF 残留 Stable Diffusion。",
+      "size_kb": 21.5
+    },
+    {
+      "id": "fake-warrant",
+      "file": "04_fake_warrant.png",
+      "name": "假冒公检法通缉令",
+      "expect": "高风险",
+      "desc": "红头 + 公章 + 二维码的伪造公文版式（实测 64 分），无相机元数据。",
+      "size_kb": 95.1
+    }
+  ]
+}

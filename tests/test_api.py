@@ -139,3 +139,53 @@ def test_视频鉴伪_缺少文件返回422(client):
     resp = client.post("/api/v1/detect/video")
 
     assert resp.status_code == 422
+
+
+# ---------------------------------------------------------------------------
+# 图片 / 截图鉴伪
+# ---------------------------------------------------------------------------
+
+
+def test_图片鉴伪_正常照片判低风险(client):
+    sample = Path("data/samples/images/01_normal_photo.jpg")
+    if not sample.is_file():
+        pytest.skip("缺少内置图片样本")
+
+    resp = client.post(
+        "/api/v1/detect/image",
+        files={"file": (sample.name, sample.read_bytes(), "image/jpeg")},
+    )
+
+    assert resp.status_code == 200, resp.text
+    data = resp.json()
+    assert data["risk_score"] < 30
+    assert data["ela"]["heatmap"].startswith("data:image/png;base64,")
+    assert data["exif"]["camera"], "正常照片应带有相机元数据"
+
+
+def test_图片鉴伪_假通缉令判高风险并识别公文版式(client):
+    sample = Path("data/samples/images/04_fake_warrant.png")
+    if not sample.is_file():
+        pytest.skip("缺少内置图片样本")
+
+    resp = client.post(
+        "/api/v1/detect/image",
+        files={"file": (sample.name, sample.read_bytes(), "image/png")},
+    )
+
+    assert resp.status_code == 200, resp.text
+    data = resp.json()
+    assert data["risk_score"] >= 60
+    assert not data["exif"]["camera"]
+    assert any("公文版式" == label or "ELA" in label for label in data["labels"])
+    assert data["ela"]["block_ratio"] >= 5
+
+
+def test_图片鉴伪_不支持的格式返回415(client):
+    resp = client.post(
+        "/api/v1/detect/image",
+        files={"file": ("note.txt", b"hello", "text/plain")},
+    )
+
+    assert resp.status_code == 415
+    assert "不支持的图片类型" in resp.json()["detail"]

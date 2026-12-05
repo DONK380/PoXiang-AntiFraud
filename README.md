@@ -151,6 +151,10 @@
 
 ![云原生观测台](docs/images/05-cloud.png)
 
+**⑥ 照片与截图鉴伪** — 左原图、右 ELA 叠加，红框标出误差异常区域；下方是 EXIF、频域指标与取证要点
+
+![图片鉴伪](docs/images/06-image-forensics.png)
+
 ---
 
 ## 🚀 一条命令启动
@@ -234,7 +238,9 @@ flowchart LR
 | `GET` | `/health` | 引擎版本、知识库条数、模块可用性、CPU/内存、数据库状态 |
 | `POST` | `/api/v1/detect/video` | 上传视频 → rPPG + MediaPipe 结构化报告（自动入库） |
 | `POST` | `/api/v1/liveness/analyze` | 同上（别名），额外返回 `pipeline_steps` 五步真实耗时 |
-| `GET` | `/api/v1/samples` | 内置对照样本库（2 正常 + 6 异常，含预期风险） |
+| `POST` | `/api/v1/detect/image` | 图片 / 截图鉴伪：ELA 热力图 + EXIF 审查 + 边缘频域伪影 |
+| `GET` | `/api/v1/samples` | 视频对照样本库（2 正常 + 6 异常，含预期风险） |
+| `GET` | `/api/v1/samples/images` | 图片对照样本库（正常照片 / PS 回单 / AI 人脸 / 假通缉令） |
 | `GET` | `/api/v1/history/videos` | 鉴伪历史（含完整报告 payload，可回看） |
 | `POST` | `/api/v1/honeypot/chat` | 诈骗话术 → 反制回复 + 涉诈情报（自动入库） |
 | `GET` | `/api/v1/history/honeypot` | 蜜罐对话历史（意图 / 卡号 / MCP 调用） |
@@ -268,6 +274,8 @@ curl -X POST http://localhost:8080/api/v1/detect/video \
 
 **蜜罐反制。** ChromaDB 存反诈话术，LangGraph 编排状态机：识别意图、检索话术、让 AI 替身扮成好骗的人继续聊，最后用正则把卡号、收款码、链接抠出来。
 
+**图片与截图鉴伪。** 上传照片、转账回单或通缉令，本地做 ELA 重压缩比对（分块差异定位局部篡改）、EXIF 软件痕迹审查、人脸边缘与频域检查，单张不到 1 秒；配置视觉大模型时再叠加图文涉诈识别，没配就走规则兜底。
+
 **工具链。** 一个独立的 FastMCP 服务，对外开五个工具：威胁情报校验、话术库比对、风险画像评级、Webhook 告警（飞书、钉钉、企业微信）、带 SHA-256 指纹的 PDF 报告。前端的 MCP 面板能看到每次调用的参数、耗时和返回摘要。
 
 ---
@@ -299,6 +307,7 @@ curl -X POST http://localhost:8080/api/v1/detect/video \
 | 4 | 进「司法举证」→ 固化一条 → 校验整条链 | SHA-256 哈希链、篡改检测、一键导出 JSON |
 | 5 | 进「云原生观测台」→ 拖 QPS 滑块 | 真实 CPU / 内存 / 探针延迟 + 2→6 副本扩缩容动画 |
 | 6 | 打开 `http://localhost:8080/docs` | Swagger，全部接口可直接 Try it out |
+| 7 | 回「活体鉴伪」→ 切「🖼️ 照片与截图鉴伪」→ 点「PS 篡改转账截图」 | 风险 76、ELA 红框定位被粘贴的金额、EXIF 显示 Photoshop |
 
 
 
@@ -356,14 +365,16 @@ PoXiang-AntiFraud/
 ├── assets/
 │   └── demo/                     # 早期演示视频（保留兼容）
 ├── data/
-│   ├── samples/                  # 内置对照样本库：2 正常 + 6 异常（单个 0.2–2.1MB）
+│   ├── samples/                  # 视频对照样本：2 正常 + 6 异常（单个 0.2–2.1MB）
+│   │   └── images/               # 图片对照样本：正常照片 / PS 回单 / AI 人脸 / 假通缉令
 │   ├── antifraud_kb.json         # 370 条反诈语料源文件（含 40 条 AIGC 视频专项）
 │   └── poxiang.db                # 运行时 SQLite（gitignore）
 ├── scripts/
 │   ├── clean_and_seed_db.py      # 清洗 + 入库（去重 / 修分类 / 标准化风险）
 │   ├── web_harvest_kb.py         # 联网采集 + 结构化 + 去重入库（API / CI 共用）
 │   ├── run_benchmark.py          # 本地基准评测（内存 / 抽取 P-R / 视频基线）
-│   ├── make_demo_samples.py      # 用 OpenCV 合成 8 个对照样本并写 manifest
+│   ├── make_demo_samples.py      # 用 OpenCV 合成 8 个视频样本并写 manifest
+│   ├── make_demo_images.py       # 用 Pillow 合成 4 张图片样本（含 ELA 热点）
 │   ├── build_antifraud_kb.py     # 语料批量生成（80 场景 × 4 渠道）
 │   ├── prefetch_models.py        # 构建期预下载 11MB MediaPipe 模型
 │   └── validate_kb.py            # CI 校验：字段 / 规模 / 去重

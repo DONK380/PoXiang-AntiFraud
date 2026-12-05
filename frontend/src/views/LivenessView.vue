@@ -1,7 +1,8 @@
 <script setup>
-import { computed, onActivated, onMounted, onUnmounted, reactive, ref } from "vue";
+import { computed, onActivated, onMounted, onUnmounted, reactive, ref, watch } from "vue";
 import { useRouter } from "vue-router";
 import ReportModal from "../components/ReportModal.vue";
+import ImageForensics from "./ImageForensics.vue";
 import { loadState, saveState, clearState } from "../composables/usePersist";
 
 const router = useRouter();
@@ -95,6 +96,9 @@ function finishPipeline(result) {
 }
 
 /* ---------------- 主动物理破防挑战 ---------------- */
+const mode = ref(loadState("liveness.mode", "video") === "image" ? "image" : "video");
+watch(mode, (value) => saveState("liveness.mode", value));
+
 const CHALLENGE_ACTIONS = [
   { id: "nose", title: "捏鼻子 / 按压鼻梁", desc: "观察鼻梁阴影与手指边缘是否穿模、糊成一团。" },
   { id: "palm", title: "手掌遮脸晃动", desc: "观察 AI 换脸是否瞬间掉帧、闪现原脸或五官扭曲。" },
@@ -514,10 +518,17 @@ onUnmounted(() => {
     <h1>活体与物理破防鉴伪</h1>
     <p class="lead">
       上传一段正脸视频（≤ 500MB，≤ 15 秒），系统先做 rPPG 心跳提取，再用 MediaPipe 逐帧检查侧脸、
-      遮挡与关键点跳变，最后加权给出综合风险分。结论会用大白话写在最上面。
+      遮挡与关键点跳变，最后加权给出综合风险分。照片和截图则走 ELA、EXIF 与边缘伪影取证，
+      两种模式都给出大白话结论。
     </p>
   </section>
 
+  <div class="mode-tabs">
+    <button :class="{ active: mode === 'video' }" @click="mode = 'video'">🎬 视频活体鉴伪</button>
+    <button :class="{ active: mode === 'image' }" @click="mode = 'image'">🖼️ 照片与截图鉴伪</button>
+  </div>
+
+  <div v-show="mode === 'video'">
   <div class="grid two">
     <div class="panel">
       <h2>① 选择样本</h2>
@@ -892,6 +903,10 @@ onUnmounted(() => {
     </table>
   </div>
 
+  </div>
+
+  <ImageForensics v-if="mode === 'image'" />
+
   <ReportModal
     :open="reportOpen"
     title="活体鉴伪完整取证报告"
@@ -903,6 +918,37 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
+.mode-tabs {
+  display: inline-flex;
+  gap: 6px;
+  padding: 4px;
+  margin-bottom: 16px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: #0a1322;
+}
+
+.mode-tabs button {
+  padding: 8px 16px;
+  border-radius: 9px;
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  font-size: 13px;
+  cursor: pointer;
+  transition: 0.16s ease;
+}
+
+.mode-tabs button:hover {
+  color: var(--text);
+}
+
+.mode-tabs button.active {
+  background: rgba(34, 211, 238, 0.12);
+  color: var(--cyan);
+  box-shadow: inset 0 0 0 1px rgba(34, 211, 238, 0.35);
+}
+
 .verdict {
   display: flex;
   gap: 14px;

@@ -1,0 +1,496 @@
+<script setup>
+import { computed, onMounted, ref } from "vue";
+import { useRouter } from "vue-router";
+import { loadState, saveState } from "../composables/usePersist";
+
+const router = useRouter();
+
+const samples = ref([]);
+const file = ref(null);
+const preview = ref("");
+const result = ref(loadState("liveness.image.result", null) || null);
+const loading = ref(false);
+const error = ref("");
+const toast = ref("");
+const activeSample = ref("");
+const sealing = ref(false);
+const dragging = ref(false);
+const showHeatmap = ref(false);
+
+const saved = loadState("liveness.image.meta", null);
+if (saved?.name) {
+  activeSample.value = saved.id || "";
+}
+
+function acceptFile(f) {
+  if (!f) return;
+  file.value = f;
+  activeSample.value = "";
+  error.value = "";
+  preview.value = URL.createObjectURL(f);
+  analyze();
+}
+
+function onDrop(event) {
+  dragging.value = false;
+  const f = event.dataTransfer?.files?.[0];
+  if (f) acceptFile(f);
+}
+
+function pick(event) {
+  const f = event.target.files?.[0];
+  if (f) acceptFile(f);
+}
+
+async function loadSamples() {
+  try {
+    const res = await fetch("/api/v1/samples/images", { cache: "no-store" });
+    const data = await res.json();
+    samples.value = data.items || [];
+  } catch (err) {
+    samples.value = [];
+  }
+}
+
+async function runSample(item) {
+  if (loading.value) return;
+  activeSample.value = item.id;
+  error.value = "";
+  try {
+    const res = await fetch(item.url || `/samples/images/${item.file}`, { cache: "no-store" });
+    if (!res.ok) throw new Error("样本读取失败");
+    const blob = await res.blob();
+    file.value = new File([blob], item.file, { type: blob.type || "image/png" });
+    preview.value = URL.createObjectURL(blob);
+    saveState("liveness.image.meta", { id: item.id, name: item.name });
+    await analyze();
+  } catch (err) {
+    error.value = err.message || String(err);
+  }
+}
+
+async function analyze() {
+  if (!file.value || loading.value) return;
+  loading.value = true;
+  error.value = "";
+  try {
+    const body = new FormData();
+    body.append("file", file.value);
+    const res = await fetch("/api/v1/detect/image", { method: "POST", body });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+    result.value = data;
+    saveState("liveness.image.result", data);
+  } catch (err) {
+    error.value = err.message || String(err);
+  } finally {
+    loading.value = false;
+  }
+}
+
+const tone = computed(() => {
+  const score = result.value?.risk_score ?? 0;
+  if (score >= 60) return "bad";
+  if (score >= 30) return "warn";
+  return "ok";
+});
+
+const plainTitle = computed(() => {
+  const score = result.value?.risk_score ?? 0;
+  if (score >= 60) return "这张图大概率是伪造或涉诈素材";
+  if (score >= 30) return "这张图有点问题，先别拿它当凭证";
+  return "这张图没发现明显的伪造痕迹";
+});
+
+const plainText = computed(() => {
+  const r = result.value;
+  if (!r) return "";
+  const bits = [];
+  if (r.exif?.traces?.length) bits.push(`元数据里带着「${r.exif.traces.join("、")}」的编辑或生成痕迹`);
+  if (!r.exif?.camera) bits.push("没有相机拍摄信息");
+  if (r.ela?.block_ratio >= 5) bits.push("有一小块区域的压缩误差明显高于其他地方，像是局部改过");
+  if (r.content?.elements?.length) bits.push(r.content.elements[0]);
+  return bits.length ? bits.join("；") + "。" : "可以正常使用，但仍建议核对来源。";
+});
+
+const advice = computed(() => {
+  const score = result.value?.risk_score ?? 0;
+  if (score >= 60) return "别拿它当转账凭证或身份证明；保存原图并连同对方账号一起提交平台或警方。";
+  if (score >= 30) return "先别据此转账或签约，让对方提供原始文件、换渠道核实。";
+  return "如需作为证据，建议保留原始文件与拍摄设备，不要二次压缩。";
+});
+
+function highlightStyle(box) {
+  return {
+    left: `${box.x * 100}%`,
+    top: `${box.y * 100}%`,
+    width: `${box.w * 100}%`,
+    height: `${box.h * 100}%`
+  };
+}
+
+async function seal() {
+  const r = result.value;
+  if (!r) return;
+  sealing.value = true;
+  try {
+    const body = {
+      kind: "图片鉴伪结论",
+      content: [
+        `图片 ${r.filename || r.request_id}（${r.image.width}×${r.image.height}）综合风险 ${r.risk_score}（${r.verdict}）`,
+        `ELA 分块差异 ${r.ela.block_ratio} 倍；EXIF ${r.exif.present ? "存在" : "缺失"}${r.exif.traces.length ? "，含 " + r.exif.traces.join("、") : ""}`,
+        `图文要素：${(r.content.elements || []).join("；") || "无"}`
+      ].join("；"),
+      operator: "analyst-01"
+    };
+    const res = await fetch("/api/v1/evidence/add", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body)
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+    router.push({ path: "/evidence", query: { sealed: data.item.index } });
+  } catch (err) {
+    error.value = `固化失败：${err.message}`;
+  } finally {
+    sealing.value = false;
+  }
+}
+
+function reset() {
+  file.value = null;
+  preview.value = "";
+  result.value = null;
+  error.value = "";
+  activeSample.value = "";
+  saveState("liveness.image.result", null);
+}
+
+onMounted(loadSamples);
+</script>
+
+<template>
+  <div class="grid two">
+    <div class="panel">
+      <h2>① 上传图片或选样本</h2>
+
+      <div
+        class="dropzone"
+        :class="{ dragging }"
+        @dragover.prevent="dragging = true"
+        @dragleave.prevent="dragging = false"
+        @drop.prevent="onDrop"
+      >
+        <input type="file" accept="image/jpeg,image/png,image/webp,image/bmp" @change="pick" />
+        <div class="dz-icon">⬆</div>
+        <div class="dz-title">{{ file?.name || "点击选择图片，或直接拖进来" }}</div>
+        <div class="dz-hint">jpg / png / webp · ≤ 20MB · 截图、回单、通缉令、人脸照都可以</div>
+      </div>
+
+      <div class="divider"></div>
+
+      <div style="display: flex; justify-content: space-between; align-items: baseline">
+        <h3 style="margin: 0">内置对照图</h3>
+        <span class="dim" style="font-size: 11.5px">{{ samples.length }} 张 · 点击即分析</span>
+      </div>
+      <p class="dim" style="font-size: 12px; margin: 6px 0 10px">
+        一张正常照片、三张伪造素材。同样跑一遍，能看出 ELA、EXIF 与规则各自负责什么。
+      </p>
+
+      <div class="sample-grid">
+        <button
+          v-for="s in samples"
+          :key="s.id"
+          class="sample-card"
+          :class="{ active: activeSample === s.id, bad: s.expect !== '低风险' }"
+          :disabled="loading"
+          :title="s.desc"
+          @click="runSample(s)"
+        >
+          <span class="s-badge">{{ s.expect }}</span>
+          <span class="s-name">{{ s.name }}</span>
+          <span class="s-meta">{{ s.size_kb }} KB</span>
+        </button>
+      </div>
+
+      <p v-if="error" class="notice error" style="margin-top: 12px">{{ error }}</p>
+      <p v-if="loading" class="notice" style="margin-top: 12px">本地取证中：ELA 重压缩 → EXIF 审查 → 人脸边缘与频域…</p>
+
+      <div class="divider"></div>
+      <h3>判定口径</h3>
+      <table class="mini">
+        <tr><th>低风险</th><td>&lt; 30 · 无软件痕迹、有相机元数据、ELA 均匀</td></tr>
+        <tr><th>中风险</th><td>30–60 · 缺元数据或局部误差偏高</td></tr>
+        <tr><th>高风险</th><td>≥ 60 · 生成/编辑软件痕迹、ELA 局部突变、公文版式</td></tr>
+      </table>
+    </div>
+
+    <div class="panel">
+      <div style="display: flex; justify-content: space-between; align-items: center">
+        <h2 style="margin: 0">② 取证结果</h2>
+        <button v-if="result" class="btn ghost" style="padding: 4px 10px" @click="reset">清空</button>
+      </div>
+
+      <template v-if="result">
+        <div class="verdict" :class="tone" style="margin-top: 12px">
+          <div class="v-head">
+            <span class="v-title">{{ plainTitle }}</span>
+            <span class="v-score mono">{{ result.risk_score }}</span>
+          </div>
+          <p class="v-text">{{ plainText }}</p>
+          <p class="v-advice">{{ advice }}</p>
+          <div class="tag-row">
+            <span v-for="label in result.labels" :key="label" class="tag warn">{{ label }}</span>
+            <span v-if="!result.labels.length" class="tag ok">无明显异常</span>
+          </div>
+        </div>
+
+        <div class="divider"></div>
+
+        <h3>ELA 误差水平对比</h3>
+        <p class="dim" style="font-size: 12px; margin: 4px 0 8px">
+          原图与「重压缩后做差」的叠加。红/蓝亮块就是压缩行为与周围不一致的地方，通常对应局部粘贴或换脸融合。
+          分块差异 {{ result.ela.block_ratio }} 倍（≥5 需复核，≥8 高度可疑）。
+        </p>
+        <div class="ela-row">
+          <figure>
+            <img :src="result.image.preview" alt="原图" />
+            <figcaption>原图</figcaption>
+            <span
+              v-for="(box, i) in result.ela.hotspots"
+              :key="i"
+              class="hotspot"
+              :style="highlightStyle(box)"
+            ></span>
+          </figure>
+          <figure>
+            <img :src="showHeatmap ? result.ela.heatmap : result.ela.overlay" alt="ELA" />
+            <figcaption>{{ showHeatmap ? "ELA 热力图" : "ELA 叠加" }}</figcaption>
+          </figure>
+        </div>
+        <button class="btn ghost" style="padding: 4px 10px; font-size: 12px" @click="showHeatmap = !showHeatmap">
+          {{ showHeatmap ? "看叠加图" : "看纯热力图" }}
+        </button>
+
+        <div class="divider"></div>
+
+        <h3>元数据与图像指标</h3>
+        <table class="mini">
+          <tr><th>相机信息</th><td>{{ result.exif.camera || "缺失" }}</td></tr>
+          <tr><th>软件痕迹</th><td>{{ result.exif.traces.length ? result.exif.traces.join("、") : "无" }}</td></tr>
+          <tr><th>拍摄时间</th><td>{{ result.exif.datetime || "缺失" }}</td></tr>
+          <tr><th>人脸检测</th><td>{{ result.face.count }} 张{{ result.face.blur_gap ? `，面/背清晰度比 ${result.face.blur_gap}` : "" }}</td></tr>
+          <tr><th>高频能量</th><td>{{ result.face.hf_ratio }}</td></tr>
+          <tr><th>图片规格</th><td>{{ result.image.width }}×{{ result.image.height }} · {{ result.image.size_kb }} KB · {{ result.elapsed_ms }} ms</td></tr>
+        </table>
+
+        <div class="divider"></div>
+
+        <h3>图文要素（{{ result.content.source === "llm" ? "视觉大模型" : "本地规则" }}）</h3>
+        <ul class="points">
+          <li v-for="(el, i) in result.content.elements" :key="i">{{ el }}</li>
+          <li v-if="!result.content.elements.length" class="dim">未发现明显涉诈元素</li>
+        </ul>
+
+        <div class="divider"></div>
+
+        <h3>取证要点</h3>
+        <ul class="points">
+          <li v-for="(pt, i) in result.points" :key="i">{{ pt }}</li>
+        </ul>
+
+        <p v-if="result.warnings?.length" class="notice" style="margin-top: 10px">
+          {{ result.warnings.join("；") }}
+        </p>
+
+        <div style="display: flex; gap: 10px; flex-wrap: wrap; margin-top: 14px">
+          <button class="btn primary" :disabled="sealing" @click="seal">
+            {{ sealing ? "固化中…" : "🧾 一键固化到司法举证" }}
+          </button>
+        </div>
+      </template>
+
+      <p v-else class="dim" style="padding: 40px 0; text-align: center">
+        还没有结果，先上传一张图或点左侧样本
+      </p>
+    </div>
+  </div>
+</template>
+
+<style scoped>
+.sample-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.sample-card {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 10px 11px;
+  text-align: left;
+  border: 1px solid var(--border);
+  border-left: 2px solid rgba(52, 211, 153, 0.55);
+  border-radius: 10px;
+  background: #0a1322;
+  color: var(--text);
+  cursor: pointer;
+  transition: 0.16s ease;
+}
+
+.sample-card.bad {
+  border-left-color: rgba(248, 113, 113, 0.55);
+}
+
+.sample-card:hover:not(:disabled) {
+  border-color: var(--cyan);
+}
+
+.sample-card.active {
+  border-color: rgba(34, 211, 238, 0.6);
+  background: rgba(34, 211, 238, 0.09);
+}
+
+.s-badge {
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  align-self: flex-start;
+  color: var(--muted);
+  background: #101d30;
+}
+
+.sample-card.bad .s-badge {
+  color: #fecaca;
+  background: rgba(248, 113, 113, 0.14);
+}
+
+.s-name {
+  font-size: 12.5px;
+}
+
+.s-meta {
+  font-size: 11px;
+  color: var(--dim);
+}
+
+.verdict {
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  padding: 14px 16px;
+  background: #0a1322;
+}
+
+.verdict.ok {
+  border-color: rgba(52, 211, 153, 0.45);
+  background: rgba(52, 211, 153, 0.06);
+}
+
+.verdict.warn {
+  border-color: rgba(251, 191, 36, 0.45);
+  background: rgba(251, 191, 36, 0.06);
+}
+
+.verdict.bad {
+  border-color: rgba(248, 113, 113, 0.5);
+  background: rgba(248, 113, 113, 0.07);
+}
+
+.v-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 10px;
+}
+
+.v-title {
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.v-score {
+  font-size: 26px;
+  color: var(--cyan);
+}
+
+.verdict.bad .v-score {
+  color: #fca5a5;
+}
+
+.verdict.warn .v-score {
+  color: #fde68a;
+}
+
+.verdict.ok .v-score {
+  color: #a7f3d0;
+}
+
+.v-text {
+  margin: 8px 0 0;
+  font-size: 13px;
+  line-height: 1.7;
+}
+
+.v-advice {
+  margin: 6px 0 10px;
+  font-size: 12.5px;
+  line-height: 1.7;
+  color: var(--muted);
+}
+
+.tag-row {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.ela-row {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.ela-row figure {
+  position: relative;
+  margin: 0;
+}
+
+.ela-row img {
+  width: 100%;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  display: block;
+}
+
+.ela-row figcaption {
+  font-size: 11.5px;
+  color: var(--dim);
+  margin-top: 4px;
+  text-align: center;
+}
+
+.hotspot {
+  position: absolute;
+  border: 2px solid #f87171;
+  border-radius: 4px;
+  box-shadow: 0 0 12px rgba(248, 113, 113, 0.55);
+  pointer-events: none;
+}
+
+.points {
+  margin: 6px 0 0;
+  padding-left: 18px;
+  font-size: 12.5px;
+  line-height: 1.8;
+  color: var(--muted);
+}
+
+@media (max-width: 900px) {
+  .sample-grid,
+  .ela-row {
+    grid-template-columns: 1fr;
+  }
+}
+</style>
