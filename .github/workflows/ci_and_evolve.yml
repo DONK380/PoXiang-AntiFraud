@@ -42,9 +42,11 @@ jobs:
         # 视觉模块对缺失依赖已做降级处理；MediaPipe 真实推理由云端部署环境验证。
         run: |
           python -m pip install --upgrade pip
-          pip install streamlit plotly numpy scipy reportlab opencv-python-headless \
+          # 与 requirements.txt 保持一致（CI 不装 mediapipe：体积大且依赖图形库）
+          pip install numpy scipy reportlab opencv-python-headless \
                       chromadb langgraph fastmcp openai requests pytest \
-                      fastapi uvicorn python-multipart httpx psutil
+                      fastapi uvicorn python-multipart httpx psutil \
+                      sqlalchemy "psycopg[binary]"
       - name: 运行测试
         run: python -m pytest tests -q
 
