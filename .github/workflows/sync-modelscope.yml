@@ -35,19 +35,23 @@ jobs:
           MODELSCOPE_TOKEN: ${{ secrets.MODELSCOPE_TOKEN }}
         run: |
           if [ -z "$MODELSCOPE_TOKEN" ]; then
-            echo "::error::缺少 MODELSCOPE_TOKEN，请在 Settings → Secrets and variables → Actions 添加"
-            exit 1
+            # 未配置 Secret 时给出显式警告并跳过，避免把主分支 CI 打红
+            echo "::warning::未配置 MODELSCOPE_TOKEN，本次跳过同步。请在 Settings → Secrets and variables → Actions 添加后重新运行。"
+            echo "SKIP_SYNC=1" >> "$GITHUB_ENV"
+            exit 0
           fi
           git remote add ms "https://oauth2:${MODELSCOPE_TOKEN}@www.modelscope.cn/studios/Ljr93311/PoXiang-AntiFraud.git"
           git fetch ms master
 
       - name: 基于魔搭 master 合并 main
+        if: env.SKIP_SYNC != '1'
         run: |
           git checkout -B sync-ms ms/master
           git merge main -X theirs --allow-unrelated-histories \
             -m "sync: auto deploy from GitHub main"
 
       - name: 安全推送（严禁 --force）
+        if: env.SKIP_SYNC != '1'
         run: |
           # 不使用 --force：万一魔搭侧有平台自动提交，宁可失败也不能覆盖
           git push ms HEAD:master
