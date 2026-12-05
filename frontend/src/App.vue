@@ -74,7 +74,7 @@ onUnmounted(() => {
     </main>
 
     <footer class="footer">
-      破相 PoXiang · v5.0 云原生版 · rPPG + MediaPipe + LangGraph + FastMCP · Vue 3 + FastAPI + Docker / K8s
+      破相 PoXiang · v5.1 云原生版 · rPPG + MediaPipe + LangGraph + FastMCP · Vue 3 + FastAPI + Docker / K8s
     </footer>
   </div>
 </template>

@@ -56,9 +56,14 @@ function honeypotDraft() {
   const cards = (ent.cards || []).join("、") || "无";
   const links = (ent.links || []).join("、") || "无";
   const phones = [...(ent.phones || []), ...(ent.service_phones || [])].join("、") || "无";
+  // 与蜜罐页一致：取全会话置信度最高的一轮，而不是只看最后一轮
+  const turns = h.turns || [];
+  const best = turns.length
+    ? turns.reduce((a, b) => ((b.confidence || 0) > (a.confidence || 0) ? b : a))
+    : null;
   return [
     `蜜罐会话 ${h.sessionId || "未记录"}，${(h.messages || []).length} 条消息`,
-    `识别意图：${res.intent || "—"}（置信度 ${((res.confidence || 0) * 100).toFixed(0)}%）`,
+    `识别意图：${best?.intent || res.intent || "—"}`,
     `涉诈卡号：${cards}；链接：${links}；电话：${phones}`,
     `MCP 调用 ${(res.mcp_calls || []).length} 次`
   ].join("；");

@@ -439,11 +439,11 @@ onMounted(scrollToEnd);
       <template v-else>
         <div class="kpi-row" style="grid-template-columns: repeat(2, minmax(0, 1fr))">
           <div class="kpi">
-            <div class="kpi-label">识别意图</div>
+            <div class="kpi-label">识别意图 · 最佳轮</div>
             <div class="kpi-value" style="font-size: 16px">{{ bestTurn?.intent || result.intent || "—" }}</div>
           </div>
           <div class="kpi">
-            <div class="kpi-label">置信度</div>
+            <div class="kpi-label">置信度 · 最佳轮</div>
             <div class="kpi-value">{{ ((bestTurn?.confidence ?? result.confidence) * 100).toFixed(0) }}<small>%</small></div>
           </div>
           <div class="kpi">
@@ -482,7 +482,7 @@ onMounted(scrollToEnd);
 
         <template v-if="result.trace.length">
           <div class="divider"></div>
-          <h3>状态流转</h3>
+          <h3>状态流转 · 最近一轮</h3>
           <div class="log">
             <div v-for="(step, i) in result.trace" :key="i">
               <span class="t">{{ String(i + 1).padStart(2, "0") }}</span>
