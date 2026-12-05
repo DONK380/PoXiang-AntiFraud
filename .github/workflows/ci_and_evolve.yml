@@ -115,7 +115,7 @@ jobs:
       #     tags: |
       #       type=ref,event=branch
       #       type=sha,format=short
-      #       type=raw,value=5.0.0
+      #       type=raw,value=5.1.0
       #
       # - name: 构建并推送
       #   uses: docker/build-push-action@v6

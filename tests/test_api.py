@@ -34,9 +34,9 @@ def test_健康检查_返回版本与知识库规模(client):
 
     assert resp.status_code == 200
     body = resp.json()
-    assert body["version"] == ENGINE_VERSION == "5.0.0"
+    assert body["version"] == ENGINE_VERSION
     assert body["status"] in {"ok", "degraded"}
-    assert body["kb"]["documents"] >= 300, "知识库应加载 320 条语料，实际 {}".format(body["kb"]["documents"])
+    assert body["kb"]["documents"] >= 300, "知识库应加载 374 条语料，实际 {}".format(body["kb"]["documents"])
     assert body["kb"]["categories"] == 10, "分类应为 10 类，实际 {}".format(body["kb"]["categories"])
     assert set(body["modules"]) == {"rppg", "mediapipe", "langgraph", "mcp"}
 
@@ -45,7 +45,7 @@ def test_健康检查_暴露uptime与引擎标识(client):
     body = client.get("/health").json()
 
     assert body["uptime_seconds"] >= 0
-    assert "PoXiang v5.0" in body["engine"]
+    assert "PoXiang v5.1" in body["engine"]
 
 
 def test_swagger文档可访问(client):

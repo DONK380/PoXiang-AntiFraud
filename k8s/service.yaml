@@ -1,5 +1,5 @@
 # ============================================================
-# 破相 PoXiang · Service（v5.0）
+# 破相 PoXiang · Service（v5.1 · 单容器同源）
 # 默认 ClusterIP（集群内调用）；文末附 NodePort 示例供临时联调。
 # ============================================================
 apiVersion: v1
@@ -16,24 +16,6 @@ spec:
   ports:
     - name: http
       port: 8000
-      targetPort: http
-      protocol: TCP
----
-# 前端 Service：集群内访问 http://poxiang-web:8501
-apiVersion: v1
-kind: Service
-metadata:
-  name: poxiang-web
-  labels:
-    app.kubernetes.io/name: poxiang-web
-    app.kubernetes.io/part-of: poxiang
-spec:
-  type: ClusterIP
-  selector:
-    app.kubernetes.io/name: poxiang-web
-  ports:
-    - name: http
-      port: 8501
       targetPort: http
       protocol: TCP
 ---

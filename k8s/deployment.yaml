@@ -1,5 +1,5 @@
 # ============================================================
-# 破相 PoXiang · API Deployment（v5.0）
+# 破相 PoXiang · API Deployment（v5.1 · Vue 3 + FastAPI 单容器）
 # 应用：kubectl apply -f k8s/
 #
 # 前置 Secret（不要把真实 Key 写进 YAML / 仓库）：
@@ -17,7 +17,7 @@ metadata:
   labels:
     app.kubernetes.io/name: poxiang-api
     app.kubernetes.io/part-of: poxiang
-    app.kubernetes.io/version: "5.0.0"
+    app.kubernetes.io/version: "5.1.0"
 spec:
   replicas: 2
   revisionHistoryLimit: 3
@@ -46,7 +46,7 @@ spec:
         fsGroup: 10001
       containers:
         - name: api
-          image: ghcr.io/donk380/poxiang-antifraud:5.0.0
+          image: ghcr.io/donk380/poxiang-antifraud:5.1.0
           imagePullPolicy: IfNotPresent
           command:
             - uvicorn
@@ -120,67 +120,3 @@ spec:
           emptyDir:
             sizeLimit: 1Gi
       terminationGracePeriodSeconds: 30
----
-# ============================================================
-# 可选：前端 Streamlit Deployment（内网访问即可，一般不直接对外）
-# ============================================================
-apiVersion: apps/v1
-kind: Deployment
-metadata:
-  name: poxiang-web
-  labels:
-    app.kubernetes.io/name: poxiang-web
-    app.kubernetes.io/part-of: poxiang
-spec:
-  replicas: 1
-  selector:
-    matchLabels:
-      app.kubernetes.io/name: poxiang-web
-  template:
-    metadata:
-      labels:
-        app.kubernetes.io/name: poxiang-web
-        app.kubernetes.io/part-of: poxiang
-    spec:
-      securityContext:
-        runAsNonRoot: true
-        runAsUser: 10001
-      containers:
-        - name: web
-          image: ghcr.io/donk380/poxiang-antifraud:5.0.0
-          command:
-            - streamlit
-            - run
-            - app.py
-            - --server.port=8501
-            - --server.address=0.0.0.0
-            - --server.headless=true
-          ports:
-            - name: http
-              containerPort: 8501
-          env:
-            - name: POXIANG_API_BASE
-              value: http://poxiang-api:8000
-          envFrom:
-            - secretRef:
-                name: poxiang-secrets
-                optional: true
-          resources:
-            requests:
-              cpu: "100m"
-              memory: "384Mi"
-            limits:
-              cpu: "500m"
-              memory: "1Gi"
-          readinessProbe:
-            httpGet:
-              path: /_stcore/health
-              port: http
-            initialDelaySeconds: 10
-            periodSeconds: 10
-          livenessProbe:
-            httpGet:
-              path: /_stcore/health
-              port: http
-            initialDelaySeconds: 30
-            periodSeconds: 30

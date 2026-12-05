@@ -9,11 +9,12 @@
 name: poxiang
 
 services:
-  poxiang-api:
+  api:
+    container_name: poxiang-api
     build:
       context: .
       dockerfile: Dockerfile
-    image: poxiang-antifraud:5.0.0
+    image: poxiang-antifraud:5.1.0
     command:
       - uvicorn
       - api.server:app

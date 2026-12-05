@@ -1,12 +1,11 @@
 # ============================================================
-# 破相 PoXiang · 生产镜像（v5.0 云原生 · Vue 3 + FastAPI 单容器）
+# 破相 PoXiang · 生产镜像（v5.1 · Vue 3 + FastAPI 单容器）
 #
 # 两阶段构建：
 #   1) node:20-alpine 编译 Vue 前端 → /frontend/dist
 #   2) python:3.11-slim 装后端依赖、预置 MediaPipe 模型，再把 dist 拷进来
 #
 # 一个镜像同时承载：Vue 静态站点 + FastAPI（同源，无跨域）
-# 应用为单角色：Vue 静态站点 + FastAPI 同源服务
 # ============================================================
 
 # ---------- Stage 1：前端构建 ----------
@@ -76,5 +75,5 @@ EXPOSE 7860
 HEALTHCHECK --interval=30s --timeout=5s --start-period=40s --retries=3 \
     CMD python -c "import os,urllib.request,sys; port=os.getenv('PORT','7860'); sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:%s/health' % port, timeout=4).status == 200 else 1)"
 
-# 默认全栈角色；Streamlit 由 compose / K8s 覆盖 command
+# 单容器全栈：uvicorn 同时提供 /api/v1 与 Vue 静态站点（同源，无跨域）
 CMD ["sh", "-c", "uvicorn api.server:app --host 0.0.0.0 --port ${PORT:-7860}"]

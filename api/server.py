@@ -49,8 +49,8 @@ from modules.vision import mediapipe_check as physical_module
 from modules.vision import image_forensics as image_module
 from modules.vision import rppg as rppg_module
 
-ENGINE_VERSION = "5.0.0"
-ENGINE_LABEL = "PoXiang v5.0 · rPPG + MediaPipe + LangGraph + FastMCP"
+ENGINE_VERSION = "5.1.0"
+ENGINE_LABEL = "PoXiang v{} · rPPG + MediaPipe + LangGraph + FastMCP".format(ENGINE_VERSION)
 STARTED_AT = time.time()
 
 # Vue 构建产物（多阶段镜像中由 node 阶段产出）；不存在时退化为纯 API 服务
