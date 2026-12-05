@@ -16,7 +16,7 @@
 
 </div>
 
-> **v5.0 · Vue 3 + FastAPI 单容器融合架构** — 一个镜像同时托管 Vue 3 前端与 FastAPI 服务（同源、无跨域），11MB MediaPipe 模型预置进镜像，首次鉴伪 **约 4 秒**（v4 需等 85 秒下载）；K8s 三份清单通过 `kubeconform -strict` 静态校验。Streamlit 版作为双轨保留，不再作为主入口。
+> **v5.0 · Vue 3 + FastAPI 单容器融合架构** — 一个镜像同时托管 Vue 3 前端与 FastAPI 服务（同源、无跨域），11MB MediaPipe 模型预置进镜像，首次鉴伪 **约 4 秒**（v4 需等 85 秒下载）；K8s 三份清单通过 `kubeconform -strict` 静态校验；鉴伪、蜜罐、举证全链路写入数据库（SQLite 本地 / PostgreSQL + Supabase 均可）。
 
 ---
 
@@ -56,11 +56,12 @@ docker compose up -d --build
 
 | 入口 | 地址 | 说明 |
 | :--- | :--- | :--- |
-| **Vue 全栈界面** | <http://localhost:8080> | 5 个路由页，与 API 同源，无跨域 |
-| **API 文档** | <http://localhost:8080/docs> | Swagger，四个接口可 Try it out |
-| **Streamlit 界面** | <http://localhost:8501> | 双轨并行，含完整举证报告 |
+| **在线体验（国内直连）** | <https://www.modelscope.cn/studios/Ljr93311/PoXiang-AntiFraud> | 魔搭托管，免安装 |
+| **Vue 全栈界面（本地）** | <http://localhost:8080> | 5 个路由页，与 API 同源，无跨域 |
+| **API 文档** | <http://localhost:8080/docs> | Swagger，全部接口可 Try it out |
 
 - **模型已预置**：11MB MediaPipe 模型随镜像分发，首次鉴伪约 **4 秒**（v5.0 之前需要等 85 秒下载）。
+- **数据自动落库**：启动时执行 ETL（去重 / 修分类 / 标准化风险）写入 `antifraud_kb`；鉴伪、蜜罐、举证记录同步入库。
 - 首次构建 3–8 分钟（npm + pip 依赖全量下载），之后命中缓存约 20 秒。
 - 端口被占用、Docker 未启动等排错见 [Docker 部署](#-docker-部署从零到一) 第 9 节。
 
@@ -70,7 +71,6 @@ docker compose up -d --build
 graph TD
     A[浏览器 / 第三方系统] --> B[Vue 3 前端<br/>5 个路由页 · 深色科技风]
     B -->|同源 /api/v1| API[FastAPI 网关<br/>CORS · X-Process-Time · 异常兜底 · SPA 托管]
-    S[Streamlit 双轨界面 :8501] -.->|可选| API
 
     subgraph 视觉与信号处理层
         API --> C1[OpenCV + NumPy/SciPy<br/>rPPG 绿通道 FFT 心率提取]
@@ -83,6 +83,10 @@ graph TD
         D1 --> D3[正则提取涉诈账号/链接]
     end
     
+    subgraph 数据层
+        API --> DB[(SQLAlchemy<br/>SQLite / PostgreSQL)]
+    end
+
     subgraph 外部工具层 - FastMCP 协议解耦
         D3 -- MCP Client 动态调用 --> E[FastMCP Server]
         E --> F1[Webhook 外部手机告警<br/>飞书/钉钉/企微]
@@ -115,14 +119,22 @@ flowchart LR
 
 ## 🔌 API 接口表
 
-四个接口全部同源（`8080`），无跨域配置。
+全部接口同源（`8080`），无跨域配置；Swagger 见 `/docs`。
 
 | 方法 | 路径 | 用途 |
 | :--- | :--- | :--- |
-| `GET` | `/health` | 引擎版本、ChromaDB 条数、模块可用性（K8s 探针） |
-| `POST` | `/api/v1/detect/video` | 上传视频 → rPPG + MediaPipe 结构化报告 |
-| `POST` | `/api/v1/honeypot/chat` | 诈骗话术 → 反制回复 + 涉诈情报 |
-| `POST` | `/api/v1/kb/evolve` | 新套路实时沉淀进知识库 |
+| `GET` | `/health` | 引擎版本、知识库条数、模块可用性、CPU/内存、数据库状态 |
+| `POST` | `/api/v1/detect/video` | 上传视频 → rPPG + MediaPipe 结构化报告（自动入库） |
+| `GET` | `/api/v1/history/videos` | 鉴伪历史（含完整报告 payload，可回看） |
+| `POST` | `/api/v1/honeypot/chat` | 诈骗话术 → 反制回复 + 涉诈情报（自动入库） |
+| `GET` | `/api/v1/history/honeypot` | 蜜罐对话历史（意图 / 卡号 / MCP 调用） |
+| `POST` | `/api/v1/kb/evolve` | 新套路实时沉淀进内存知识库 |
+| `GET` | `/api/v1/kb/search` | 语义检索反诈话术（top_k 可调） |
+| `GET` | `/api/v1/kb/recent` | 最近沉淀条目 |
+| `GET` | `/api/v1/kb/cleaning-report` | 数据清洗统计 + 数据库连接状态 |
+| `POST` | `/api/v1/kb/clean` | 重新执行清洗（`?force=true` 清空重建） |
+| `GET` | `/api/v1/evidence/list` | 司法哈希链（按块倒序，含链头哈希） |
+| `POST` | `/api/v1/evidence/add` | 服务端计算 SHA-256 并固化一条证据 |
 
 ```bash
 # 蜜罐对话
@@ -132,7 +144,7 @@ curl -X POST http://localhost:8080/api/v1/honeypot/chat \
 
 # 视频鉴伪
 curl -X POST http://localhost:8080/api/v1/detect/video \
-  -F "file=@test_samples/face_sample_12s.mp4"
+  -F "file=@assets/demo/face_sample_12s.mp4"
 ```
 
 ---
@@ -164,18 +176,18 @@ curl -X POST http://localhost:8080/api/v1/detect/video \
 
 ## 🎬 三分钟演示路径
 
-不想读文档？按这个顺序点，三分钟看完所有能力（Vue 版，`http://localhost:8080`）：
+不想读文档？按这个顺序点，三分钟看完所有能力：
 
 | # | 操作 | 你会看到 |
 | :--- | :--- | :--- |
-| 1 | 打开 `http://localhost:8080` | 深色总览页：定位一句话、8 个技术栈徽章、实时知识库条数 |
+| 1 | 打开 <https://www.modelscope.cn/studios/Ljr93311/PoXiang-AntiFraud>（本地部署则用 `http://localhost:8080`） | 深色总览页：定位一句话、8 个技术栈徽章、实时知识库条数 |
 | 2 | 点「活体物理鉴伪」→ 一键加载演示样本 | 风险分 / BPM / SNR / 帧数 + 物理破防事件表（模型已预置，约 4 秒） |
 | 3 | 进「AI 蜜罐」→ 点预设「冒充公检法」 | 多轮周旋、意图识别、右侧 MCP 调用链与提取到的卡号 |
 | 4 | 进「司法举证」→ 固化一条 → 校验整条链 | SHA-256 哈希链、篡改检测、一键导出 JSON |
 | 5 | 进「云原生观测台」→ 拖 QPS 滑块 | 真实 CPU / 内存 / 探针延迟 + 2→6 副本扩缩容动画 |
-| 6 | 打开 `http://localhost:8080/docs` | Swagger，四个接口可直接 Try it out |
+| 6 | 打开 `http://localhost:8080/docs` | Swagger，全部接口可直接 Try it out |
 
-> Streamlit 版（`:8501`）保留完整业务流，额外提供六章节 PDF 举证报告；模型同样已预置，首次鉴伪约 4 秒。
+
 
 ---
 
@@ -184,8 +196,8 @@ curl -X POST http://localhost:8080/api/v1/detect/video \
 | 环节 | 实现 |
 | :--- | :--- |
 | **离线语料** | `data/antifraud_kb.json`：**320 条 / 10 类**，统一字段 `id` / `category` / `scam_script` / `risk_level` / `counter_strategy` / `keywords`，由 `scripts/build_antifraud_kb.py` 可复现生成 |
-| **在线检索** | ChromaDB 内存实例 + 字符 n-gram 哈希向量（不下载 embedding 模型、不产生 `chroma_db/`），检索结果按场景去重 |
-| **新套路沉淀** | 标签页 2「沉淀新套路」：一键从会话提炼 → 写入内存集合（热更新，下一次检索即命中）→ 导出 JSON 片段 |
+| **在线检索** | ChromaDB 内存实例 + 字符 n-gram 哈希向量（不下载 embedding 模型、不产生 `chroma_db/`）；同一份语料经 ETL 落入 `antifraud_kb` 供统计与清洗 |
+| **新套路沉淀** | 蜜罐页「沉淀上链」与观测台「知识飞轮」：一键从会话提炼 → 写入内存集合与 `antifraud_kb`（热更新，下一次检索即命中）→ 可导出 |
 | **持续演进** | `.github/workflows/ci_and_evolve.yml`：push 与每周一定时触发，自动校验 JSON 结构与去重并执行 `pytest` |
 
 > 数据飞轮：`线上会话 → 人工确认 → 沉淀入库 → 导出合并 → CI 校验 → 下次部署生效`。
@@ -197,7 +209,6 @@ curl -X POST http://localhost:8080/api/v1/detect/video \
 | 模块分层 | 核心技术 / 依赖库 | 选型理由 |
 | :--- | :--- | :--- |
 | **前端交互与可视化** | `Vue 3`、`Vite`、`Vue Router` | 5 个路由页的深色科技风 SPA；直接以 SVG 绘制 rPPG 波形与频谱，零图表库依赖；构建产物由 FastAPI 同源托管 |
-| **双轨前端（保留）** | `Streamlit`、`Plotly` | 保留完整业务流与 PDF 举证报告，便于快速迭代与对照验证 |
 | **生物信号与视觉** | `OpenCV (headless)`、`NumPy`、`SciPy`、`MediaPipe` | 轻量化 CPU 即可实时运行，无需昂贵 GPU；`headless` 版本完美适配 Linux 云端部署 |
 | **RAG 与 Agent 编排** | `LangGraph`、`ChromaDB`、`OpenAI SDK` | 状态机精准控制蜜罐周旋流转，避免大模型失控；兼容 DeepSeek/硅基流动等主流接口 |
 | **外部工具协议** | `FastMCP`、`Requests`、`ReportLab / FPDF2` | 基于标准 MCP 协议实现 AI 能力与外部通知/文件系统的彻底解耦，易于扩展 |
@@ -210,49 +221,51 @@ curl -X POST http://localhost:8080/api/v1/detect/video \
 
 ```text
 PoXiang-AntiFraud/
-├── app.py                      # Streamlit 主入口（4 大标签页，含云原生观测台）
-├── api/
-│   └── server.py               # FastAPI 微服务（鉴伪 / 蜜罐 / 知识库 + SPA 托管）
-├── frontend/                   # Vue 3 + Vite 前端（5 个路由页）
-│   ├── src/views/              # 总览 / 活体鉴伪 / 蜜罐 / 举证 / 观测台
-│   ├── package.json            # 依赖与构建脚本
-│   └── dist/                   # 构建产物（gitignore，镜像内由 node 阶段生成）
-├── Dockerfile                  # 两阶段镜像：node 构建前端 → python 运行 + 模型预置
-├── docker-compose.yml          # 单机编排：poxiang-api(8080→7860) + poxiang-web(8501)
-├── .dockerignore               # 构建上下文瘦身（排除密钥 / 视频 / 缓存）
-├── k8s/
-│   ├── deployment.yaml         # 2 副本、资源配额、/health 探针、Secret 注入
-│   ├── service.yaml            # ClusterIP + 可选 NodePort
-│   └── hpa.yaml                # HPA：2–6 副本，CPU 70% 触发扩容
-├── requirements.txt            # Python 依赖清单（含 Linux 云端 SQLite 兼容补丁）
-├── packages.txt                # Streamlit Cloud 系统级依赖（libgl1 / libegl1 等）
-├── LICENSE                     # MIT 开源协议
-├── .gitignore                  # 隐私与大文件屏蔽规则（.env、视频、PDF、向量库）
-├── README.md                   # 项目文档
-├── docs/
-│   └── images/                 # 效果截图（README 直接引用）
+├── api/                          # FastAPI 后端网关
+│   ├── server.py                 # 路由 / 中间件 / SPA 托管 / 业务编排
+│   ├── database.py               # 数据访问层（SQLite / PostgreSQL 自适应）
+│   └── models.py                 # 4 张表：鉴伪 / 蜜罐 / 举证 / 知识库
+├── frontend/                     # Vue 3 + Vite 前端（5 个路由页）
+│   ├── src/views/                # 总览 / 活体鉴伪 / 蜜罐 / 举证 / 观测台
+│   ├── src/components/           # 模型配置弹窗、取证报告弹窗
+│   ├── src/composables/          # 全局配置与 localStorage 持久化
+│   ├── package.json              # 依赖与构建脚本
+│   └── dist/                     # 构建产物（gitignore，镜像内由 node 阶段生成）
+├── Dockerfile                    # 两阶段：node 构建前端 → python 运行 + 模型预置
+├── docker-compose.yml            # 单机编排：poxiang-api(8080→7860)
+├── .dockerignore                 # 构建上下文瘦身（排除密钥 / 缓存）
+├── k8s/                          # 生产清单（已通过 kubeconform -strict）
+│   ├── deployment.yaml           # 2 副本、资源配额、/health 探针、Secret 注入
+│   ├── service.yaml              # ClusterIP + 可选 NodePort
+│   └── hpa.yaml                  # HPA：2–6 副本，CPU 70% 触发扩容
+├── assets/
+│   └── demo/                     # 内置演示视频（370KB，随镜像分发）
 ├── data/
-│   └── antifraud_kb.json       # 320 条反诈语料（10 大类，统一结构）
+│   ├── antifraud_kb.json         # 320 条反诈语料源文件
+│   └── poxiang.db                # 运行时 SQLite（gitignore）
 ├── scripts/
-│   ├── build_antifraud_kb.py   # 语料批量生成（80 场景 × 4 渠道）
-│   ├── prefetch_models.py      # 构建期预下载 11MB MediaPipe 模型
-│   └── validate_kb.py          # CI 校验：字段 / 规模 / 去重
-├── .github/
-│   └── workflows/
-│       └── ci_and_evolve.yml   # 校验 + 回归 + K8s 静态校验 + 镜像构建
+│   ├── clean_and_seed_db.py      # 清洗 + 入库（去重 / 修分类 / 标准化风险）
+│   ├── build_antifraud_kb.py     # 语料批量生成（80 场景 × 4 渠道）
+│   ├── prefetch_models.py        # 构建期预下载 11MB MediaPipe 模型
+│   └── validate_kb.py            # CI 校验：字段 / 规模 / 去重
+├── .github/workflows/
+│   ├── ci_and_evolve.yml         # 校验 + 回归 + K8s 静态校验 + 镜像构建
+│   └── sync-modelscope.yml       # 推 main 后自动同步魔搭
 ├── tests/
-│   ├── test_app.py             # Streamlit 交互与核心逻辑用例
-│   └── test_api.py             # FastAPI 接口用例（TestClient）
-└── modules/                    # 核心业务分层模块
+│   └── test_api.py               # FastAPI 接口用例（TestClient）
+├── docs/images/                  # 界面预览截图（README 直接引用）
+├── requirements.txt              # Python 依赖（含 SQLAlchemy / psycopg）
+├── LICENSE                       # MIT 开源协议
+└── modules/                      # 核心业务分层模块
     ├── vision/
-    │   ├── rppg.py             # rPPG 绿色通道提取与 FFT 频谱分析
-    │   └── mediapipe_check.py  # MediaPipe FaceMesh 物理破防检测
+    │   ├── rppg.py               # rPPG 绿色通道提取与 FFT 频谱分析
+    │   └── mediapipe_check.py    # MediaPipe FaceMesh 物理破防检测
     ├── agent/
-    │   ├── rag_store.py        # ChromaDB 反诈话术库（内存实例 + 降级检索）
-    │   └── honeypot_graph.py   # LangGraph 反诈蜜罐状态机编排
+    │   ├── rag_store.py          # ChromaDB 反诈话术库（内存实例 + 降级检索）
+    │   └── honeypot_graph.py     # LangGraph 反诈蜜罐状态机编排
     └── mcp/
-        ├── mcp_server.py       # 独立 FastMCP 服务端（告警、情报校验、PDF 取证）
-        └── bridge.py           # FastMCP 客户端桥接（真协议调用 + 直连降级）
+        ├── mcp_server.py         # 独立 FastMCP 服务端（告警、情报校验、PDF 取证）
+        └── bridge.py             # FastMCP 客户端桥接（真协议调用 + 直连降级）
 ```
 
 ---
@@ -297,9 +310,13 @@ pip install -r requirements.txt
 
 ### 5. 启动应用
 ```bash
-streamlit run app.py
+# 先构建前端（只需一次，改动前端后重跑）
+cd frontend && npm install && npm run build && cd ..
+
+# 启动后端网关（同时托管 frontend/dist）
+uvicorn api.server:app --reload --port 7860
 ```
-启动后浏览器将自动打开 `http://localhost:8501`。
+启动后浏览器打开 `http://localhost:7860`。
 
 ---
 
@@ -325,7 +342,6 @@ docker compose up -d --build
 | <http://localhost:8080> | Vue 全栈界面 | 总览 / 活体鉴伪 / 蜜罐 / 举证 / 观测台 |
 | <http://localhost:8080/docs> | FastAPI Swagger | 四个接口可直接 Try it out |
 | <http://localhost:8080/health> | 健康检查 | 版本、CPU / 内存、知识库条数、模块状态 |
-| <http://localhost:8501> | Streamlit 界面 | 双轨并行，含完整举证报告 |
 
 **耗时预期**：首次构建 3–8 分钟（要下载约 1.5GB 的 Python 依赖），之后每次启动 20 秒左右。
 
@@ -420,7 +436,6 @@ docker compose ps
 ```
 NAME            STATUS                    PORTS
 poxiang-api-1   Up 25 seconds (healthy)   0.0.0.0:8080->7860/tcp
-poxiang-web-1   Up 15 seconds (healthy)   0.0.0.0:8501->8501/tcp
 ```
 
 两行都要是 `Up ... (healthy)`：
@@ -442,7 +457,7 @@ curl http://localhost:8080/health
 
 **第三步：看界面**
 
-浏览器打开 <http://localhost:8501>，能看到暗黑风界面、左侧显示「320 条话术 / 10 类」，就是完整成功。
+浏览器打开 <http://localhost:8080>，能看到深色总览页与四张能力卡片，就是完整成功。
 
 失败时第一时间看日志，而不是猜：
 
@@ -492,7 +507,7 @@ cd PoXiang-AntiFraud
 docker compose up -d --build
 ```
 
-在云厂商控制台的**安全组**里放行 `8501`（前端）和 `8000`（API），然后用 `http://公网IP:8501` 访问。
+在云厂商控制台的**安全组**里放行 `8080`（Vue + API 同源），然后用 `http://公网IP:8080` 访问。
 
 > **安全提醒**：8000 的 API 没有任何鉴权，直接暴露公网等于把算力借给别人。生产环境建议只开 80/443，用 Nginx 反代 + HTTPS，API 仅内网可达；或加一层 API Key 校验。
 
@@ -550,8 +565,8 @@ lsof -i :8080                    # macOS / Linux
 #### Q3：第一次上传视频等了很久
 MediaPipe 需要两个 `.task` 模型（约 11MB），首次请求下载到命名卷 `poxiang-models`，网络好时几秒，慢时可能超过 1 分钟。**之后不会重复下载**，`docker compose down` 再重建容器也保留。
 
-#### Q4：页面白屏、标题显示「Streamlit」
-页面是在容器重建期间打开的，WebSocket 没连上。按 `Ctrl + F5` 强刷，或关掉标签重开；仍不行用无痕窗口（排除广告拦截插件拦截 `_stcore/stream`）。
+#### Q4：页面空白或样式丢失
+通常是浏览器缓存了旧版 `index.html`，而它引用的 assets 已被新构建替换。按 `Ctrl + F5` 强刷，或用无痕窗口打开；确认容器已加载最新镜像。
 
 #### Q5：`docker compose build` 卡在 `load metadata for docker.io/library/python:3.11-slim`
 Docker 拉不到 Docker Hub。国内网络可给 Docker Desktop 配代理，或在代理软件里把 `docker.io` / `docker.com` 设为直连；确认网络可用后先单独执行：
@@ -606,13 +621,13 @@ docker pull python:3.11-slim
 
 - **密钥零硬编码**：所有大模型 API Key 与告警 Webhook 均通过运行时侧边栏输入、`st.secrets` 或本地 `.env` 注入，源码中零敏感信息。
 - **数据隐私隔离**：`.gitignore` 严格拦截本地测试视频（`*.mp4`）、生成的举证报告（`*.pdf`）及本地向量库缓存（`chroma_db/`）。
-- **跨平台云端适配**：针对 Linux 云端容器环境，通过 `opencv-python-headless`、`packages.txt` 以及 `pysqlite3-binary` 运行时动态替换，解决无头环境与 ChromaDB SQLite 版本冲突问题。
+- **跨平台云端适配**：针对 Linux 云端容器环境，通过 `opencv-python-headless` 以及 `pysqlite3-binary` 运行时动态替换，解决无头环境与 ChromaDB SQLite 版本冲突问题。
 
 ---
 
 ## 🗺️ 迭代路线图 (Roadmap)
 
-- [x] **v1.0**：完成 Streamlit 暗黑风 MVP 骨架、基础波形展示与 PDF 报告导出
+- [x] **v1.0**：完成初版暗黑风前端骨架、基础波形展示与 PDF 报告导出
 - [x] **v2.0**：接入真实 OpenCV + SciPy rPPG 频谱分析与 MediaPipe 物理破防检测
 - [x] **v3.0**：接入 ChromaDB RAG 知识库、LangGraph 蜜罐状态机与 FastMCP 外部工具链
 - [x] **v4.0**：320 条结构化反诈库、RAG 自进化飞轮、CI 自动校验、开源文档与效果截图

@@ -1,12 +1,22 @@
 <script setup>
-import { computed, ref } from "vue";
+import { computed, onActivated, onMounted, ref } from "vue";
+import { useRouter } from "vue-router";
+import ReportModal from "../components/ReportModal.vue";
+import { loadState, saveState, clearState } from "../composables/usePersist";
+
+const router = useRouter();
 
 const file = ref(null);
 const fileName = ref("");
 const loading = ref(false);
 const stage = ref("");
 const error = ref("");
-const result = ref(null);
+const result = ref(loadState("liveness.result", null));
+const history = ref([]);
+const reportOpen = ref(false);
+const reportHash = ref("");
+const sealing = ref(false);
+const toast = ref("");
 
 const canRun = computed(() => !!file.value && !loading.value);
 
@@ -15,7 +25,6 @@ function pick(event) {
   if (!f) return;
   file.value = f;
   fileName.value = f.name;
-  result.value = null;
   error.value = "";
 }
 
@@ -54,7 +63,9 @@ async function detect() {
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
     result.value = data;
+    saveState("liveness.result", data);
     stage.value = "";
+    loadHistory();
   } catch (err) {
     error.value = err.message || String(err);
     stage.value = "";
@@ -62,6 +73,76 @@ async function detect() {
     clearTimeout(timer);
     loading.value = false;
   }
+}
+
+async function loadHistory() {
+  try {
+    const res = await fetch("/api/v1/history/videos?limit=8", { cache: "no-store" });
+    const data = await res.json();
+    history.value = data.items || [];
+  } catch (err) {
+    history.value = [];
+  }
+}
+
+function restore(item) {
+  if (!item.payload) return;
+  result.value = item.payload;
+  saveState("liveness.result", item.payload);
+  toast.value = `已回看 ${item.filename || item.request_id}`;
+  setTimeout(() => (toast.value = ""), 2000);
+}
+
+async function sealToEvidence() {
+  if (!result.value) return;
+  sealing.value = true;
+  try {
+    const r = result.value;
+    const body = {
+      kind: "鉴伪结论",
+      content: [
+        `视频 ${fileName.value || r.request_id} 综合风险 ${r.risk_score}（${r.verdict}）`,
+        `心率 ${r.liveness.bpm} BPM，SNR ${r.liveness.snr_db} dB，信号质量 ${(r.liveness.quality * 100).toFixed(0)}%`,
+        `物理破防：${r.physical ? r.physical.verdict : "未取得结果"}`
+      ].join("；"),
+      operator: "analyst-01"
+    };
+    const res = await fetch("/api/v1/evidence/add", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body)
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+    router.push({ path: "/evidence", query: { sealed: data.item.index } });
+  } catch (err) {
+    error.value = `固化失败：${err.message}`;
+  } finally {
+    sealing.value = false;
+  }
+}
+
+function toHoneypot() {
+  router.push({ path: "/honeypot", query: { from: "liveness" } });
+}
+
+async function openFullReport() {
+  try {
+    const res = await fetch("/api/v1/evidence/list?limit=1", { cache: "no-store" });
+    const data = await res.json();
+    reportHash.value = data.head_hash || "";
+  } catch (err) {
+    reportHash.value = "";
+  }
+  reportOpen.value = true;
+}
+
+function resetAll() {
+  clearState("liveness.result");
+  result.value = null;
+  file.value = null;
+  fileName.value = "";
+  error.value = "";
 }
 
 const riskColor = computed(() => {
@@ -76,6 +157,31 @@ const riskTag = computed(() => {
   if (r >= 60) return "bad";
   if (r >= 30) return "warn";
   return "ok";
+});
+
+const plain = computed(() => {
+  if (!result.value) return null;
+  const r = result.value.risk_score;
+  if (r >= 60)
+    return {
+      tone: "bad",
+      icon: "⛔",
+      title: "这大概率不是真人",
+      text: "画面高度疑似 AI 换脸或翻拍。不要转账、不要在视频里确认身份；把视频和聊天记录保存好，直接报警或联系银行冻结。"
+    };
+  if (r >= 30)
+    return {
+      tone: "warn",
+      icon: "⚠️",
+      title: "有点可疑，先别转钱",
+      text: "检测到部分异常特征。让对方在镜头前转头、遮住半张脸再说句话，再验一次；仍不放心就走线下核实。"
+    };
+  return {
+    tone: "ok",
+    icon: "✅",
+    title: "看起来是真人出镜",
+    text: "心跳信号和面部运动自然，没发现伪造痕迹。可以正常沟通；只要涉及转账，仍建议当面或另拨电话确认。"
+  };
 });
 
 const physicalRisk = computed(() => Number(result.value?.physical?.risk_score ?? 50));
@@ -109,6 +215,38 @@ const peakX = computed(() => {
   });
   return (idx + 0.5) * barStep.value;
 });
+
+const reportSections = computed(() => {
+  if (!result.value) return [];
+  const r = result.value;
+  const physicalLines = r.physical
+    ? [
+        `物理风险 ${r.physical.risk_score}：${r.physical.verdict}`,
+        ...r.physical.events.slice(0, 5).map((e) => `${e.t}s ${e.kind}：${e.detail}`)
+      ]
+    : ["本次未取得物理检测结果"];
+  return [
+    { title: "一句话结论", lines: [`${plain.value.title}。${plain.value.text}`] },
+    {
+      title: "活体鉴伪摘要",
+      lines: [
+        `综合风险 ${r.risk_score}（${r.verdict}）`,
+        `心率 ${r.liveness.bpm} BPM，信噪比 ${r.liveness.snr_db} dB，信号质量 ${(r.liveness.quality * 100).toFixed(0)}%`,
+        `分析帧数 ${r.liveness.frames}，耗时 ${r.elapsed_ms} ms，请求号 ${r.request_id}`
+      ]
+    },
+    { title: "物理破防事件", lines: physicalLines },
+    { title: "下一步建议", lines: [plain.value.text] }
+  ];
+});
+
+onMounted(() => {
+  loadHistory();
+});
+
+onActivated(() => {
+  loadHistory();
+});
 </script>
 
 <template>
@@ -116,8 +254,8 @@ const peakX = computed(() => {
     <div class="eyebrow">LIVENESS · PHYSICAL BREAK</div>
     <h1>活体与物理破防鉴伪</h1>
     <p class="lead">
-      上传一段正脸视频（≤ 500MB，≤ 15 秒），系统会先做 rPPG 心跳提取，再用 MediaPipe 逐帧检查侧脸、
-      遮挡与关键点跳变，最后加权给出综合风险分。
+      上传一段正脸视频（≤ 500MB，≤ 15 秒），系统先做 rPPG 心跳提取，再用 MediaPipe 逐帧检查侧脸、
+      遮挡与关键点跳变，最后加权给出综合风险分。结论会用大白话写在最上面。
     </p>
   </section>
 
@@ -135,11 +273,13 @@ const peakX = computed(() => {
           {{ loading ? "分析中…" : "开始鉴伪" }}
         </button>
         <button class="btn" :disabled="loading" @click="runDemo">一键加载演示样本</button>
+        <button class="btn ghost" :disabled="!result" @click="resetAll">清空结果</button>
       </div>
 
       <p v-if="fileName" class="mono" style="margin-top: 12px">已选：{{ fileName }}</p>
       <p v-if="stage" class="notice" style="margin-top: 12px">{{ stage }}</p>
       <p v-if="error" class="notice error" style="margin-top: 12px">{{ error }}</p>
+      <p v-if="toast" class="notice" style="margin-top: 12px">{{ toast }}</p>
 
       <div class="divider"></div>
       <h3>判定口径</h3>
@@ -154,7 +294,7 @@ const peakX = computed(() => {
       <h2>② 检测结果</h2>
 
       <div v-if="!result && !loading" class="dim" style="padding: 40px 0; text-align: center">
-        还没有结果，先选一个视频
+        还没有结果，先选一个视频，或点「一键加载演示样本」
       </div>
 
       <div v-if="loading" class="dim" style="padding: 40px 0; text-align: center">
@@ -162,6 +302,24 @@ const peakX = computed(() => {
       </div>
 
       <template v-if="result">
+        <div v-if="plain" class="verdict" :class="plain.tone">
+          <div class="v-icon">{{ plain.icon }}</div>
+          <div>
+            <div class="v-title">{{ plain.title }}</div>
+            <p class="v-text">{{ plain.text }}</p>
+          </div>
+        </div>
+
+        <div class="flow-actions">
+          <button class="btn" :disabled="sealing" @click="sealToEvidence">
+            {{ sealing ? "固化中…" : "➡️ 一键固化到司法举证" }}
+          </button>
+          <button class="btn ghost" @click="toHoneypot">🍯 转入 AI 蜜罐反制</button>
+          <button class="btn ghost" @click="openFullReport">📄 一键生成完整取证报告</button>
+        </div>
+
+        <div class="divider"></div>
+
         <div style="display: flex; align-items: baseline; gap: 12px">
           <div class="kpi-value" style="font-size: 40px; color: riskColor">
             {{ result.risk_score }}
@@ -288,9 +446,96 @@ const peakX = computed(() => {
       </template>
     </div>
   </div>
+
+  <div class="panel">
+    <div style="display: flex; justify-content: space-between; align-items: center">
+      <h2 style="margin: 0">历史鉴伪记录</h2>
+      <span class="dim" style="font-size: 12px">点击任意一条可回看完整报告</span>
+    </div>
+
+    <p v-if="!history.length" class="dim" style="padding: 18px 0">还没有历史记录，先跑一次鉴伪</p>
+
+    <table v-else class="mini">
+      <thead>
+        <tr><th>时间</th><th>文件</th><th>风险</th><th>心率</th><th>结论</th><th></th></tr>
+      </thead>
+      <tbody>
+        <tr v-for="item in history" :key="item.id">
+          <td class="mono">{{ item.created_at.slice(11, 19) }}</td>
+          <td>{{ item.filename || item.request_id }}</td>
+          <td class="mono" :style="{ color: item.risk_score >= 60 ? 'var(--red)' : item.risk_score >= 30 ? 'var(--amber)' : 'var(--green)' }">
+            {{ item.risk_score }}
+          </td>
+          <td class="mono">{{ item.bpm }} bpm</td>
+          <td class="dim" style="font-size: 12px">{{ item.verdict }}</td>
+          <td><button class="btn ghost" style="padding: 4px 10px" @click="restore(item)">回看</button></td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <ReportModal
+    :open="reportOpen"
+    title="活体鉴伪完整取证报告"
+    :sections="reportSections"
+    :hash="reportHash"
+    :meta="{ reportId: result?.request_id }"
+    @close="reportOpen = false"
+  />
 </template>
 
 <style scoped>
+.verdict {
+  display: flex;
+  gap: 14px;
+  align-items: flex-start;
+  padding: 16px 18px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: #0a1322;
+  margin-bottom: 14px;
+}
+
+.verdict.ok {
+  border-color: rgba(52, 211, 153, 0.5);
+  background: rgba(52, 211, 153, 0.08);
+}
+
+.verdict.warn {
+  border-color: rgba(251, 191, 36, 0.5);
+  background: rgba(251, 191, 36, 0.08);
+}
+
+.verdict.bad {
+  border-color: rgba(248, 113, 113, 0.55);
+  background: rgba(248, 113, 113, 0.09);
+}
+
+.v-icon {
+  font-size: 26px;
+  line-height: 1;
+}
+
+.v-title {
+  font-size: 17px;
+  font-weight: 700;
+  margin-bottom: 4px;
+}
+
+.v-text {
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 1.7;
+  color: var(--text);
+  opacity: 0.9;
+}
+
+.flow-actions {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
 .chart {
   width: 100%;
   height: 140px;

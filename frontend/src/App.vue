@@ -66,7 +66,11 @@ onUnmounted(() => {
     <ConfigModal />
 
     <main class="page">
-      <RouterView />
+      <RouterView v-slot="{ Component }">
+        <KeepAlive>
+          <component :is="Component" />
+        </KeepAlive>
+      </RouterView>
     </main>
 
     <footer class="footer">

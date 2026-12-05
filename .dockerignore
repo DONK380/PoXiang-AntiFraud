@@ -27,7 +27,6 @@ __pycache__
 !.env.example
 *.key
 *.pem
-.streamlit/secrets.toml
 
 # ---- 检材、模型、生成物 ----
 test_samples/
@@ -60,3 +59,6 @@ k8s/
 .idea
 .DS_Store
 Thumbs.db
+
+# ---- 运行时数据库（挂载宿主 data/，不打进镜像）----
+data/poxiang.db

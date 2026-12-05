@@ -1,19 +1,38 @@
 <script setup>
-import { nextTick, ref } from "vue";
+import { computed, nextTick, onMounted, ref, watch } from "vue";
+import { useRoute } from "vue-router";
 import { modelConfig, openConfig } from "../composables/useConfig";
+import ReportModal from "../components/ReportModal.vue";
+import { loadState, saveState, clearState } from "../composables/usePersist";
 
-const messages = ref([]);
-const input = ref("");
-const loading = ref(false);
-const error = ref("");
-const result = ref(null);
-const turnIndex = ref(0);
+const route = useRoute();
+
+const DRILL = [
+  "喂？是王女士本人吗？这里是市公安局经侦支队。我们查到你的身份证被人冒用，在异地开立了一个涉案账户，需要你配合做资金核查。",
+  "不要紧张，配合核查就行。你现在把卡里的钱转到一个安全账户，核查完 24 小时内原路退回。你卡里大概有多少钱？",
+  "记一下：卡号 6222 0202 0011 8899 356，户名陈某某，开户行 XX 银行 XX 支行。转完把回单截图发我，这事不要跟任何人说。"
+];
 
 const presets = [
-  { label: "冒充公检法", text: "我是市公安局经侦支队的，你的账户涉嫌洗钱，请把钱转到安全账户 6222 0202 0011 8899 356" },
+  { label: "冒充公检法", text: DRILL[0] },
   { label: "刷单返利", text: "加我微信领任务，先垫付 299 元下单，完成后连本带利返你 380，链接 http://t.cn/A6xk9abc" },
   { label: "冒充客服退款", text: "您的快递丢失了，我们双倍赔付，请提供银行卡号和短信验证码，客服电话 400-8123-456" }
 ];
+
+const saved = loadState("honeypot", { messages: [], result: null, turnIndex: 0, sessionId: "" });
+
+const messages = ref(saved.messages || []);
+const result = ref(saved.result || null);
+const turnIndex = ref(saved.turnIndex || 0);
+const sessionId = ref(saved.sessionId || `HS-${Date.now().toString(36)}`);
+const input = ref("");
+const loading = ref(false);
+const drilling = ref(false);
+const sealing = ref(false);
+const error = ref("");
+const reportOpen = ref(false);
+const reportHash = ref("");
+const toast = ref("");
 
 const scrollBox = ref(null);
 
@@ -22,8 +41,40 @@ async function scrollToEnd() {
   if (scrollBox.value) scrollBox.value.scrollTop = scrollBox.value.scrollHeight;
 }
 
+function persist() {
+  saveState("honeypot", {
+    messages: messages.value,
+    result: result.value,
+    turnIndex: turnIndex.value,
+    sessionId: sessionId.value
+  });
+}
+
 function usePreset(p) {
   input.value = p.text;
+}
+
+async function chatOnce(text) {
+  const history = messages.value.slice(0, -1).map((m) => ({ role: m.role, content: m.content }));
+  const payload = {
+    session_id: sessionId.value,
+    utterance: text,
+    history,
+    turn_index: turnIndex.value
+  };
+  if (modelConfig.apiKey.trim()) {
+    payload.api_key = modelConfig.apiKey.trim();
+    payload.base_url = modelConfig.baseUrl.trim() || undefined;
+    payload.model = modelConfig.model.trim() || undefined;
+  }
+  const res = await fetch("/api/v1/honeypot/chat", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload)
+  });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+  return data;
 }
 
 async function send() {
@@ -36,30 +87,12 @@ async function send() {
   error.value = "";
   scrollToEnd();
 
-  const history = messages.value.slice(0, -1).map((m) => ({ role: m.role, content: m.content }));
-
-  const payload = {
-    utterance: text,
-    history,
-    turn_index: turnIndex.value
-  };
-  if (modelConfig.apiKey.trim()) {
-    payload.api_key = modelConfig.apiKey.trim();
-    payload.base_url = modelConfig.baseUrl.trim() || undefined;
-    payload.model = modelConfig.model.trim() || undefined;
-  }
-
   try {
-    const res = await fetch("/api/v1/honeypot/chat", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload)
-    });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+    const data = await chatOnce(text);
     result.value = data;
     messages.value.push({ role: "ai", content: data.reply });
     turnIndex.value += 1;
+    persist();
     scrollToEnd();
   } catch (err) {
     error.value = err.message || String(err);
@@ -68,13 +101,120 @@ async function send() {
   }
 }
 
+async function runDrill() {
+  if (drilling.value || loading.value) return;
+  drilling.value = true;
+  error.value = "";
+  toast.value = "";
+  messages.value = [];
+  result.value = null;
+  turnIndex.value = 0;
+  sessionId.value = `HS-${Date.now().toString(36)}`;
+  persist();
+
+  try {
+    for (const line of DRILL) {
+      messages.value.push({ role: "scam", content: line });
+      scrollToEnd();
+      const data = await chatOnce(line);
+      result.value = data;
+      messages.value.push({ role: "ai", content: data.reply });
+      turnIndex.value += 1;
+      persist();
+      scrollToEnd();
+      await new Promise((r) => setTimeout(r, 650));
+    }
+    toast.value = "一键演练完成：3 轮周旋，右侧已联动意图、卡号与 MCP 调用链";
+  } catch (err) {
+    error.value = `演练中断：${err.message}`;
+  } finally {
+    drilling.value = false;
+  }
+}
+
+async function sealConversation() {
+  if (!messages.value.length) return;
+  sealing.value = true;
+  try {
+    const cards = allCards.value;
+    const body = {
+      kind: "蜜罐对话摘要",
+      content: [
+        `会话 ${sessionId.value}，共 ${messages.value.length} 轮`,
+        `识别意图：${result.value?.intent || "—"}（置信度 ${((result.value?.confidence || 0) * 100).toFixed(0)}%）`,
+        cards.length ? `涉诈卡号：${cards.join("、")}` : "本轮未提取到卡号",
+        `MCP 调用：${(result.value?.mcp_calls || []).length} 次`
+      ].join("；"),
+      operator: "analyst-01"
+    };
+    const res = await fetch("/api/v1/evidence/add", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body)
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+    toast.value = `已固化到司法举证：第 ${data.item.index} 块，哈希 ${data.head_hash.slice(0, 12)}…`;
+  } catch (err) {
+    error.value = `固化失败：${err.message}`;
+  } finally {
+    sealing.value = false;
+  }
+}
+
+async function openReport() {
+  try {
+    const res = await fetch("/api/v1/evidence/list?limit=1", { cache: "no-store" });
+    const data = await res.json();
+    reportHash.value = data.head_hash || "";
+  } catch (err) {
+    reportHash.value = "";
+  }
+  reportOpen.value = true;
+}
+
 function reset() {
   messages.value = [];
   result.value = null;
   input.value = "";
   error.value = "";
+  toast.value = "";
   turnIndex.value = 0;
+  clearState("honeypot");
 }
+
+const allCards = computed(() => {
+  const cards = result.value?.entities?.cards || [];
+  return [...new Set(cards)];
+});
+
+const reportSections = computed(() => {
+  const lines = messages.value.map((m) => `${m.role === "scam" ? "骗子" : "AI 替身"}：${m.content}`);
+  return [
+    { title: "对话记录", lines: lines.length ? lines : ["暂无对话"] },
+    {
+      title: "意图与情报",
+      lines: [
+        `识别意图：${result.value?.intent || "—"}，置信度 ${((result.value?.confidence || 0) * 100).toFixed(0)}%`,
+        `人设：${result.value?.persona || "—"}，生成方式：${result.value?.llm_used ? "真实大模型" : "RAG 模板"}`,
+        allCards.value.length ? `涉诈卡号：${allCards.value.join("、")}` : "未提取到卡号"
+      ]
+    },
+    {
+      title: "MCP 调用链",
+      lines: (result.value?.mcp_calls || []).map((c, i) => `[${i + 1}] ${c.tool || c.name || "tool"} → ${c.status || c.result || "ok"}`)
+    }
+  ];
+});
+
+watch([messages, result, turnIndex], persist, { deep: true });
+
+onMounted(() => {
+  if (route.query.from === "liveness" && !messages.value.length) {
+    toast.value = "已从活体鉴伪转入：可点「⚡ 一键 AI 对话」让蜜罐与骗子周旋";
+  }
+  scrollToEnd();
+});
 </script>
 
 <template>
@@ -91,10 +231,11 @@ function reset() {
     <div class="panel">
       <div style="display: flex; justify-content: space-between; align-items: center">
         <h2 style="margin: 0">对话</h2>
-        <div style="display: flex; gap: 8px">
-          <button class="btn ghost" style="padding: 6px 10px" @click="openConfig">
-            模型配置
+        <div style="display: flex; gap: 8px; flex-wrap: wrap">
+          <button class="btn primary" style="padding: 6px 12px" :disabled="drilling || loading" @click="runDrill">
+            {{ drilling ? "演练中…" : "⚡ 一键 AI 对话" }}
           </button>
+          <button class="btn ghost" style="padding: 6px 10px" @click="openConfig">模型配置</button>
           <button class="btn ghost" style="padding: 6px 10px" @click="reset">清空</button>
         </div>
       </div>
@@ -200,6 +341,24 @@ function reset() {
           </div>
         </template>
       </template>
+
+      <div class="divider"></div>
+      <div style="display: flex; gap: 8px; flex-wrap: wrap">
+        <button class="btn" :disabled="!messages.length || sealing" @click="sealConversation">
+          {{ sealing ? "固化中…" : "➡️ 一键固化到司法举证" }}
+        </button>
+        <button class="btn ghost" :disabled="!messages.length" @click="openReport">📄 一键生成完整取证报告</button>
+      </div>
+      <p v-if="toast" class="notice" style="margin-top: 10px">{{ toast }}</p>
     </div>
   </div>
+
+  <ReportModal
+    :open="reportOpen"
+    title="蜜罐反制完整取证报告"
+    :sections="reportSections"
+    :hash="reportHash"
+    :meta="{ reportId: sessionId }"
+    @close="reportOpen = false"
+  />
 </template>

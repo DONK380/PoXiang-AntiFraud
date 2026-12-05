@@ -1,5 +1,5 @@
 <script setup>
-import { onMounted, ref } from "vue";
+import { onActivated, onMounted, ref } from "vue";
 
 const stats = ref({ documents: "—", categories: "—", uptime: "—", modules: 0 });
 
@@ -34,7 +34,7 @@ const capabilities = [
   }
 ];
 
-onMounted(async () => {
+async function loadStats() {
   try {
     const res = await fetch("/health", { cache: "no-store" });
     const data = await res.json();
@@ -47,7 +47,10 @@ onMounted(async () => {
   } catch (err) {
     stats.value.documents = "离线";
   }
-});
+}
+
+onMounted(loadStats);
+onActivated(loadStats);
 </script>
 
 <template>

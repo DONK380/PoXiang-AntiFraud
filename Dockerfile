@@ -6,7 +6,7 @@
 #   2) python:3.11-slim 装后端依赖、预置 MediaPipe 模型，再把 dist 拷进来
 #
 # 一个镜像同时承载：Vue 静态站点 + FastAPI（同源，无跨域）
-# 另可由 compose / K8s 覆盖 command 起 Streamlit（双轨并行）
+# 应用为单角色：Vue 静态站点 + FastAPI 同源服务
 # ============================================================
 
 # ---------- Stage 1：前端构建 ----------
@@ -55,8 +55,6 @@ COPY modules/ ./modules/
 COPY data/ ./data/
 # 演示样本（370KB，<5MB）：前端「一键加载演示样本」直接读 /app/assets/demo
 COPY assets/ ./assets/
-COPY app.py ./
-COPY .streamlit/ ./.streamlit/
 COPY scripts/prefetch_models.py ./scripts/prefetch_models.py
 
 # ---- 模型预置：11MB 视觉模型打进镜像，首次鉴伪从 85s 降到约 4s ----
@@ -71,8 +69,8 @@ COPY --from=frontend /frontend/dist ./frontend/dist
 
 USER poxiang
 
-# 7860 = 单容器全栈（Vue + API），8501 = Streamlit 角色
-EXPOSE 7860 8501
+# 7860 = 单容器全栈（Vue + API）
+EXPOSE 7860
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=40s --retries=3 \
     CMD python -c "import os,urllib.request,sys; port=os.getenv('PORT','7860'); sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:%s/health' % port, timeout=4).status == 200 else 1)"

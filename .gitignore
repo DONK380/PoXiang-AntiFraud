@@ -79,3 +79,6 @@ node_modules/
 # ---- 演示样本（体积 <5MB，随仓库分发）----
 !assets/demo/
 !assets/demo/*.mp4
+
+# ---- 本地 SQLite（运行时生成）----
+data/poxiang.db

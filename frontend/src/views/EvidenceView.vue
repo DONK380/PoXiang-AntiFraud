@@ -1,46 +1,34 @@
 <script setup>
-import { computed, onMounted, ref } from "vue";
+import { computed, onActivated, onMounted, ref } from "vue";
+import { useRoute } from "vue-router";
+import ReportModal from "../components/ReportModal.vue";
+
+const route = useRoute();
 
 const blocks = ref([]);
+const total = ref(0);
+const headHash = ref("GENESIS");
 const kind = ref("鉴伪结论");
 const content = ref("");
 const operator = ref("analyst-01");
 const busy = ref(false);
 const error = ref("");
+const toast = ref("");
 const verifyState = ref("");
+const reportOpen = ref(false);
+const showAll = ref(false);
 
 const kinds = ["鉴伪结论", "蜜罐对话摘要", "涉诈情报", "人工复核意见"];
 
-const storageKey = "poxiang.evidence.v5";
-
-function hex(buffer) {
-  return Array.from(new Uint8Array(buffer))
-    .map((b) => b.toString(16).padStart(2, "0"))
-    .join("");
-}
-
-async function sha256(text) {
-  if (!window.crypto?.subtle) {
-    throw new Error("当前页面不是安全上下文（需 https 或 localhost），浏览器拒绝提供 SHA-256");
-  }
-  const data = new TextEncoder().encode(text);
-  return hex(await window.crypto.subtle.digest("SHA-256", data));
-}
-
-function load() {
+async function load() {
   try {
-    const raw = localStorage.getItem(storageKey);
-    if (raw) blocks.value = JSON.parse(raw);
+    const res = await fetch("/api/v1/evidence/list?limit=100", { cache: "no-store" });
+    const data = await res.json();
+    blocks.value = data.items || [];
+    total.value = data.total || 0;
+    headHash.value = data.head_hash || "GENESIS";
   } catch (err) {
-    blocks.value = [];
-  }
-}
-
-function persist() {
-  try {
-    localStorage.setItem(storageKey, JSON.stringify(blocks.value));
-  } catch (err) {
-    /* 隐私模式下忽略 */
+    error.value = `读取失败：${err.message}`;
   }
 }
 
@@ -50,50 +38,39 @@ async function seal() {
   busy.value = true;
   error.value = "";
   try {
-    const prev = blocks.value.length ? blocks.value[blocks.value.length - 1].hash : "GENESIS";
-    const ts = new Date().toISOString();
-    const payload = `${prev}|${kind.value}|${text}|${operator.value}|${ts}`;
-    const hash = await sha256(payload);
-    blocks.value.push({
-      index: blocks.value.length + 1,
-      kind: kind.value,
-      content: text,
-      operator: operator.value,
-      ts,
-      prev,
-      hash
+    const res = await fetch("/api/v1/evidence/add", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ kind: kind.value, content: text, operator: operator.value })
     });
-    persist();
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+    toast.value = `已固化第 ${data.item.index} 块，哈希 ${data.head_hash.slice(0, 16)}…`;
     content.value = "";
     verifyState.value = "";
+    await load();
   } catch (err) {
-    error.value = err.message || String(err);
+    error.value = `固化失败：${err.message}`;
   } finally {
     busy.value = false;
   }
 }
 
-async function verify() {
+function verify() {
   verifyState.value = "";
-  for (let i = 0; i < blocks.value.length; i += 1) {
-    const b = blocks.value[i];
-    const expectPrev = i === 0 ? "GENESIS" : blocks.value[i - 1].hash;
-    const payload = `${b.prev}|${b.kind}|${b.content}|${b.operator}|${b.ts}`;
-    const hash = await sha256(payload);
-    if (b.prev !== expectPrev) {
-      verifyState.value = bad(i, "前一哈希不匹配，链条被篡改");
-      return;
-    }
-    if (hash !== b.hash) {
-      verifyState.value = bad(i, "内容与哈希不一致，条目被修改");
+  if (!blocks.value.length) return;
+  // 接口按 id 倒序返回：新块在前，因此 blocks[i].prev 应等于 blocks[i+1].hash
+  const ordered = [...blocks.value].sort((a, b) => b.index - a.index);
+  for (let i = 0; i < ordered.length; i += 1) {
+    const cur = ordered[i];
+    const older = ordered[i + 1];
+    const expect = older ? older.hash : "GENESIS";
+    if (cur.prev !== expect) {
+      verifyState.value = { ok: false, text: `第 ${cur.index} 块异常：prev 与前一块哈希不一致，链条可能被改动` };
       return;
     }
   }
-  verifyState.value = { ok: true, text: `校验通过：${blocks.value.length} 个区块完整且首尾相接` };
-}
-
-function bad(i, text) {
-  return { ok: false, text: `第 ${i + 1} 块异常：${text}` };
+  verifyState.value = { ok: true, text: `链式校验通过：${ordered.length} 个区块首尾相接，链头 ${headHash.value.slice(0, 12)}…` };
 }
 
 function exportReport() {
@@ -101,7 +78,8 @@ function exportReport() {
     system: "破相 PoXiang v5.0",
     generated_at: new Date().toISOString(),
     algorithm: "SHA-256",
-    chain_length: blocks.value.length,
+    chain_length: total.value,
+    head_hash: headHash.value,
     blocks: blocks.value
   };
   const blob = new Blob([JSON.stringify(report, null, 2)], { type: "application/json" });
@@ -113,17 +91,30 @@ function exportReport() {
   URL.revokeObjectURL(url);
 }
 
-function clearAll() {
-  if (!window.confirm("确认清空本机固化的全部证据？此操作不可撤销。")) return;
-  blocks.value = [];
-  persist();
-  verifyState.value = "";
-}
+const visible = computed(() => (showAll.value ? blocks.value : blocks.value.slice(0, 8)));
 
-onMounted(load);
+const reportSections = computed(() => {
+  const lines = blocks.value
+    .slice(0, 6)
+    .map((b) => `#${String(b.index).padStart(3, "0")} ${b.kind} · ${b.ts.slice(0, 19)} · ${b.content}`);
+  return [
+    { title: "证据链概览", lines: [`共 ${total.value} 块证据，算法 SHA-256，链头 ${headHash.value}`] },
+    { title: "最近固化的证据", lines: lines.length ? lines : ["暂无证据"] },
+    {
+      title: "校验方式",
+      lines: ["每块哈希 = SHA-256(前一块哈希 + 类型 + 内容 + 操作人 + 时间戳)", "任意一块被改动，后续链条的 prev 将无法对应"]
+    }
+  ];
+});
 
-const total = computed(() => blocks.value.length);
-const headHash = computed(() => (total.value ? blocks.value[total.value - 1].hash : "—"));
+onMounted(async () => {
+  await load();
+  if (route.query.sealed) {
+    toast.value = `从鉴伪页转入：第 ${route.query.sealed} 块已固化`;
+  }
+});
+
+onActivated(load);
 </script>
 
 <template>
@@ -131,8 +122,8 @@ const headHash = computed(() => (total.value ? blocks.value[total.value - 1].has
     <div class="eyebrow">EVIDENCE · SHA-256 CHAIN</div>
     <h1>司法级哈希举证</h1>
     <p class="lead">
-      把鉴伪结论、对话摘要与涉诈情报逐条固化：每条记录的哈希由「前一条哈希 + 本条内容 + 时间戳」计算得出，
-      任意一条被改动，后续链条都会断裂。适合作为内部取证与举证材料的完整性证明。
+      鉴伪结论、对话摘要与涉诈情报统一写入后端证据链。每一块的哈希由「前一块哈希 + 内容 + 时间戳」在服务端计算，
+      任意一条被改动，后续链条立刻断裂。
     </p>
   </section>
 
@@ -160,38 +151,45 @@ const headHash = computed(() => (total.value ? blocks.value[total.value - 1].has
 
       <div style="display: flex; gap: 10px; margin-top: 16px; flex-wrap: wrap">
         <button class="btn primary" :disabled="busy || !content.trim()" @click="seal">
-          {{ busy ? "计算哈希…" : "固化上链" }}
+          {{ busy ? "固化中…" : "固化上链" }}
         </button>
         <button class="btn" :disabled="!total" @click="verify">校验整条链</button>
-        <button class="btn ghost" :disabled="!total" @click="exportReport">导出举证材料</button>
-        <button class="btn ghost" :disabled="!total" @click="clearAll">清空</button>
+        <button class="btn ghost" :disabled="!total" @click="reportOpen = true">📄 一键生成完整取证报告</button>
+        <button class="btn ghost" :disabled="!total" @click="exportReport">导出 JSON</button>
       </div>
 
       <p v-if="error" class="notice error" style="margin-top: 12px">{{ error }}</p>
+      <p v-if="toast" class="notice" style="margin-top: 12px">{{ toast }}</p>
       <p v-if="verifyState" class="notice" :class="{ error: !verifyState.ok }" style="margin-top: 12px">
         {{ verifyState.text }}
       </p>
 
       <div class="divider"></div>
       <table class="mini">
-        <tr><th>区块数</th><td class="mono">{{ total }}</td></tr>
+        <tr><th>区块总数</th><td class="mono">{{ total }}</td></tr>
         <tr><th>链头哈希</th><td class="mono">{{ headHash }}</td></tr>
-        <tr><th>存储位置</th><td class="dim">浏览器 localStorage（演示用，不离开本机）</td></tr>
+        <tr><th>存储位置</th><td class="dim">后端数据库 judicial_evidences（SQLite / PostgreSQL）</td></tr>
       </table>
     </div>
 
     <div class="panel">
-      <h2>哈希链</h2>
+      <div style="display: flex; justify-content: space-between; align-items: center">
+        <h2 style="margin: 0">哈希链</h2>
+        <button v-if="blocks.length > 8" class="btn ghost" style="padding: 4px 10px" @click="showAll = !showAll">
+          {{ showAll ? "收起" : "查看全部" }}
+        </button>
+      </div>
+
       <p v-if="!total" class="dim" style="padding: 30px 0; text-align: center">
         还没有证据，先在左侧固化一条
       </p>
 
       <div v-else class="log" style="max-height: 520px">
-        <div v-for="b in blocks" :key="b.index" style="padding: 8px 0; border-bottom: 1px dashed #1d2b45">
+        <div v-for="b in visible" :key="b.index" style="padding: 8px 0; border-bottom: 1px dashed #1d2b45">
           <div>
             <span class="t">#{{ String(b.index).padStart(3, "0") }}</span>
             <span class="tag ok" style="margin-left: 8px">{{ b.kind }}</span>
-            <span class="dim" style="margin-left: 8px">{{ b.ts }}</span>
+            <span class="dim" style="margin-left: 8px">{{ b.ts.slice(0, 19).replace("T", " ") }}</span>
           </div>
           <div style="color: #c7d2e4; margin: 4px 0">{{ b.content }}</div>
           <div>prev {{ b.prev }}</div>
@@ -200,4 +198,13 @@ const headHash = computed(() => (total.value ? blocks.value[total.value - 1].has
       </div>
     </div>
   </div>
+
+  <ReportModal
+    :open="reportOpen"
+    title="司法举证完整取证报告"
+    :sections="reportSections"
+    :hash="headHash"
+    :meta="{ reportId: `EVID-${total}` }"
+    @close="reportOpen = false"
+  />
 </template>

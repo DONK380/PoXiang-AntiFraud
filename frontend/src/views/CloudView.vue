@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onMounted, onUnmounted, reactive, ref } from "vue";
+import { computed, onActivated, onDeactivated, onMounted, onUnmounted, reactive, ref } from "vue";
 
 const health = ref(null);
 const latency = ref(null);
@@ -31,14 +31,60 @@ async function refresh() {
   }
 }
 
-onMounted(() => {
+function startPolling() {
+  if (timer) return;
   refresh();
   timer = setInterval(refresh, 10000);
+}
+
+function stopPolling() {
+  if (timer) {
+    clearInterval(timer);
+    timer = null;
+  }
+}
+
+onMounted(() => {
+  startPolling();
+  loadCleaning();
 });
 
-onUnmounted(() => {
-  if (timer) clearInterval(timer);
+onActivated(() => {
+  startPolling();
+  loadRecent();
+  loadCleaning();
 });
+
+onDeactivated(stopPolling);
+onUnmounted(stopPolling);
+
+/* ---------------- 数据库与数据清洗 ---------------- */
+const cleaning = ref(null);
+const cleaningBusy = ref(false);
+
+async function loadCleaning() {
+  try {
+    const res = await fetch("/api/v1/kb/cleaning-report", { cache: "no-store" });
+    cleaning.value = await res.json();
+  } catch (err) {
+    cleaning.value = null;
+  }
+}
+
+async function rerunClean(force) {
+  cleaningBusy.value = true;
+  try {
+    const res = await fetch(`/api/v1/kb/clean?force=${force ? "true" : "false"}`, { method: "POST" });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+    await loadCleaning();
+    await refresh();
+  } catch (err) {
+    cleaning.value = { error: err.message };
+  } finally {
+    cleaningBusy.value = false;
+  }
+}
 
 const replicas = computed(() => {
   const need = Math.ceil(qps.value / (POLICY.perPod * (POLICY.threshold / 100)));
@@ -225,6 +271,59 @@ onMounted(() => {
         </tr>
       </table>
     </div>
+  </div>
+
+  <div class="panel">
+    <div style="display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: 8px">
+      <h2 style="margin: 0">数据库与数据清洗</h2>
+      <span class="mono dim">
+        {{ cleaning?.connection?.driver || "—" }} ·
+        {{ cleaning?.connection?.ok ? "已连接" : "未连接" }}
+      </span>
+    </div>
+
+    <p class="muted" style="margin-top: 8px">
+      启动时自动执行 ETL：去重、修分类、标准化风险等级，再写入
+      <code class="mono">antifraud_kb</code>（<code class="mono">content_hash</code> 唯一）。
+    </p>
+
+    <div class="kpi-row" style="margin-top: 12px">
+      <div class="kpi">
+        <div class="kpi-label">入库条目</div>
+        <div class="kpi-value">{{ cleaning?.db?.total ?? "—" }}<small>条</small></div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">分类数</div>
+        <div class="kpi-value">{{ cleaning?.db?.categories?.length ?? "—" }}<small>类</small></div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">去重</div>
+        <div class="kpi-value">{{ cleaning?.report?.deduped ?? 0 }}<small>条</small></div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">修复分类 / 风险</div>
+        <div class="kpi-value">
+          {{ cleaning?.report?.fixed_category ?? 0 }}
+          <small>/ {{ cleaning?.report?.fixed_risk ?? 0 }}</small>
+        </div>
+      </div>
+    </div>
+
+    <div class="divider"></div>
+
+    <div style="display: flex; gap: 10px; flex-wrap: wrap; align-items: center">
+      <button class="btn" :disabled="cleaningBusy" @click="rerunClean(false)">
+        {{ cleaningBusy ? "清洗中…" : "重新清洗" }}
+      </button>
+      <button class="btn ghost" :disabled="cleaningBusy" @click="rerunClean(true)">清空重建</button>
+      <span class="mono dim" style="font-size: 11.5px">{{ cleaning?.connection?.url }}</span>
+    </div>
+
+    <p v-if="cleaning?.error" class="notice error" style="margin-top: 10px">{{ cleaning.error }}</p>
+    <p v-else-if="cleaning?.report" class="notice" style="margin-top: 10px">
+      上次清洗：原始 {{ cleaning.report.raw }} 条 → 去重 {{ cleaning.report.deduped }} →
+      入库 {{ cleaning.report.inserted }}（库内累计 {{ cleaning.report.total_in_db }}）
+    </p>
   </div>
 
   <div class="panel">

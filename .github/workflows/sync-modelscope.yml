@@ -1,0 +1,53 @@
+name: 自动同步到魔搭 ModelScope
+
+# 推 main 后自动把最新代码镜像到魔搭仓库（ms/master），
+# 之后只需维护 GitHub，魔搭空间保持最新。
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# 同一时刻只跑一个同步任务，避免并发写坏分支
+concurrency:
+  group: sync-modelscope
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: 推送到魔搭 master
+    runs-on: ubuntu-latest
+    steps:
+      - name: 拉取完整历史（merge 需要共同祖先）
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: 配置 git 身份
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: 校验 TOKEN 并添加魔搭远程
+        env:
+          MODELSCOPE_TOKEN: ${{ secrets.MODELSCOPE_TOKEN }}
+        run: |
+          if [ -z "$MODELSCOPE_TOKEN" ]; then
+            echo "::error::缺少 MODELSCOPE_TOKEN，请在 Settings → Secrets and variables → Actions 添加"
+            exit 1
+          fi
+          git remote add ms "https://oauth2:${MODELSCOPE_TOKEN}@www.modelscope.cn/studios/Ljr93311/PoXiang-AntiFraud.git"
+          git fetch ms master
+
+      - name: 基于魔搭 master 合并 main
+        run: |
+          git checkout -B sync-ms ms/master
+          git merge main -X theirs --allow-unrelated-histories \
+            -m "sync: auto deploy from GitHub main"
+
+      - name: 安全推送（严禁 --force）
+        run: |
+          # 不使用 --force：万一魔搭侧有平台自动提交，宁可失败也不能覆盖
+          git push ms HEAD:master

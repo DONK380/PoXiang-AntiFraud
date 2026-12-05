@@ -19,10 +19,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import tempfile
 import time
 import uuid
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -33,7 +36,10 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
+from sqlalchemy import func
 
+from api.database import SessionLocal, init_db, ping as db_ping
+from api.models import AntifraudKB, HoneypotLog, JudicialEvidence, VideoDetection
 from modules.agent import honeypot_graph, rag_store
 from modules.vision import mediapipe_check as physical_module
 from modules.vision import rppg as rppg_module
@@ -52,6 +58,25 @@ SAMPLES_DIR = _BUILTIN_SAMPLES if _BUILTIN_SAMPLES.is_dir() else PROJECT_ROOT / 
 ALLOWED_SUFFIXES = {".mp4", ".mov", ".avi", ".mkv", ".webm"}
 MAX_UPLOAD_BYTES = 500 * 1024 * 1024  # 与 Streamlit 侧 maxUploadSize 保持一致
 
+# 最近一次数据清洗的统计（启动时自动执行，也可由 /api/v1/kb/clean 触发）
+CLEANING_STATE: Dict[str, Any] = {"report": None, "ran_at": None, "error": None}
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """启动时建表并把反诈语料清洗入库；失败不阻断服务（降级为纯内存检索）。"""
+    try:
+        init_db()
+        from scripts.clean_and_seed_db import run as seed_run
+
+        stats = await run_in_threadpool(seed_run)
+        CLEANING_STATE.update({"report": stats, "ran_at": time.time(), "error": None})
+    except Exception as exc:  # 数据库不可用不能导致容器起不来
+        CLEANING_STATE.update(
+            {"error": "{}: {}".format(type(exc).__name__, exc), "ran_at": time.time()}
+        )
+    yield
+
 app = FastAPI(
     title="破相 PoXiang · 反诈鉴伪微服务",
     description=(
@@ -69,6 +94,7 @@ app = FastAPI(
     # 本项目不接 OTEL 采集端，且 chromadb 会注册全局 provider 触发其注入逻辑，
     # 在 opentelemetry>=1.46 上会因 `_logs.get_logger` 签名变更直接抛 TypeError。
     telemetry={"tracing": False, "metrics": False, "logs": False},
+    lifespan=lifespan,
 )
 
 # 公开演示场景放开跨域；生产环境请收敛为具体域名
@@ -125,6 +151,7 @@ class HealthResponse(BaseModel):
     resources: Dict[str, Any] = Field(
         default_factory=dict, description="容器实时资源：cpu_percent / memory_mb / threads"
     )
+    database: Dict[str, Any] = Field(default_factory=dict, description="数据库连接状态与驱动")
 
 
 class LivenessReport(BaseModel):
@@ -187,6 +214,7 @@ class ChatTurn(BaseModel):
 
 
 class ChatRequest(BaseModel):
+    session_id: Optional[str] = Field(default=None, max_length=48, description="会话标识，用于落库分组")
     utterance: str = Field(min_length=1, max_length=2000, description="骗子本轮话术")
     history: List[ChatTurn] = Field(default_factory=list, description="历史轮次，用于延续上下文")
     turn_index: int = Field(default=0, ge=0, description="轮次序号，用于切换人设与拖延话术")
@@ -332,6 +360,53 @@ def _signal_payload(result) -> Optional[SignalPayload]:
         return None
 
 
+def _persist_detection(filename: str, payload: DetectResponse) -> None:
+    """鉴伪结果落库；失败只记日志，不影响接口返回。"""
+    try:
+        with SessionLocal() as db:
+            db.add(
+                VideoDetection(
+                    request_id=payload.request_id,
+                    filename=(filename or "")[:255],
+                    risk_score=float(payload.risk_score),
+                    verdict=payload.verdict,
+                    bpm=float(payload.liveness.bpm),
+                    snr_db=float(payload.liveness.snr_db),
+                    quality=float(payload.liveness.quality),
+                    frames=int(payload.liveness.frames),
+                    elapsed_ms=int(payload.elapsed_ms),
+                    physical_risk=float(payload.physical.risk_score) if payload.physical else None,
+                    payload=payload.model_dump(),
+                )
+            )
+            db.commit()
+    except Exception:
+        pass
+
+
+def _persist_honeypot(request: ChatRequest, response: ChatResponse) -> None:
+    """蜜罐一轮对话落库（含意图、实体与 MCP 调用）。"""
+    try:
+        with SessionLocal() as db:
+            db.add(
+                HoneypotLog(
+                    session_id=(request.session_id or "")[:48],
+                    turn_index=int(request.turn_index),
+                    utterance=request.utterance[:2000],
+                    reply=response.reply[:4000],
+                    intent=response.intent[:120],
+                    confidence=float(response.confidence),
+                    persona=response.persona[:120],
+                    llm_used=bool(response.llm_used),
+                    entities=response.entities,
+                    mcp_calls=response.mcp_calls,
+                )
+            )
+            db.commit()
+    except Exception:
+        pass
+
+
 def _combined_risk(liveness, physical) -> tuple:
     """综合风险 = 物理破防 70% + 信号质量缺口 30%（与 app.py 口径一致）。"""
     signal_gap = 100.0 * (1.0 - float(liveness.quality))
@@ -424,6 +499,7 @@ def health() -> HealthResponse:
         kb=_kb_stats(),
         modules=modules,
         resources=_process_snapshot(),
+        database=db_ping(),
     )
 
 
@@ -487,7 +563,7 @@ async def detect_video(file: UploadFile = File(..., description="mp4 / mov / avi
                 face_ratio=round(float(physical_result.face_ratio), 3),
             )
 
-        return DetectResponse(
+        response = DetectResponse(
             request_id=request_id,
             engine=ENGINE_LABEL,
             elapsed_ms=int((time.perf_counter() - started) * 1000),
@@ -507,6 +583,8 @@ async def detect_video(file: UploadFile = File(..., description="mp4 / mov / avi
             signal=_signal_payload(rppg_result),
             warnings=warnings,
         )
+        _persist_detection(file.filename or "", response)
+        return response
     finally:
         try:
             path.unlink(missing_ok=True)
@@ -543,7 +621,7 @@ async def honeypot_chat(payload: ChatRequest) -> ChatResponse:
         raise HTTPException(status_code=500, detail="蜜罐工作流执行失败：{}".format(type(exc).__name__)) from exc
 
     entities = result.get("entities") or {}
-    return ChatResponse(
+    response = ChatResponse(
         intent=str(result.get("intent", "")),
         confidence=float(result.get("confidence", 0.0)),
         reply=str(result.get("reply", "")),
@@ -557,6 +635,8 @@ async def honeypot_chat(payload: ChatRequest) -> ChatResponse:
         mcp_calls=list(result.get("mcp_calls", [])),
         trace=list(result.get("trace", [])),
     )
+    _persist_honeypot(payload, response)
+    return response
 
 
 @app.post(
@@ -627,6 +707,151 @@ def kb_recent(limit: int = Query(8, ge=1, le=50)) -> KbRecentResponse:
             }
         )
     return KbRecentResponse(items=items, kb=_kb_stats())
+
+
+# ---------------------------------------------------------------------------
+# 数据库：历史记录 / 司法举证 / 数据清洗
+# ---------------------------------------------------------------------------
+
+
+class EvidenceAddRequest(BaseModel):
+    kind: str = Field(default="鉴伪结论", max_length=64)
+    content: str = Field(min_length=1, max_length=4000)
+    operator: str = Field(default="analyst-01", max_length=64)
+
+
+@app.get("/api/v1/history/videos", tags=["历史"], summary="视频鉴伪历史")
+def history_videos(limit: int = Query(20, ge=1, le=100)) -> Dict[str, Any]:
+    """按时间倒序返回鉴伪记录，payload 内含完整报告，前端可点击回看。"""
+    with SessionLocal() as db:
+        total = db.query(VideoDetection).count()
+        rows = db.query(VideoDetection).order_by(VideoDetection.id.desc()).limit(limit).all()
+        items = [
+            {
+                "id": row.id,
+                "request_id": row.request_id,
+                "filename": row.filename,
+                "risk_score": row.risk_score,
+                "verdict": row.verdict,
+                "bpm": row.bpm,
+                "snr_db": row.snr_db,
+                "quality": row.quality,
+                "frames": row.frames,
+                "elapsed_ms": row.elapsed_ms,
+                "created_at": row.created_at.isoformat() + "Z",
+                "payload": row.payload,
+            }
+            for row in rows
+        ]
+    return {"items": items, "total": total}
+
+
+@app.get("/api/v1/history/honeypot", tags=["历史"], summary="蜜罐对话历史")
+def history_honeypot(limit: int = Query(50, ge=1, le=200)) -> Dict[str, Any]:
+    with SessionLocal() as db:
+        total = db.query(HoneypotLog).count()
+        rows = db.query(HoneypotLog).order_by(HoneypotLog.id.desc()).limit(limit).all()
+        items = [
+            {
+                "id": row.id,
+                "session_id": row.session_id,
+                "turn_index": row.turn_index,
+                "utterance": row.utterance,
+                "reply": row.reply,
+                "intent": row.intent,
+                "confidence": row.confidence,
+                "persona": row.persona,
+                "llm_used": row.llm_used,
+                "entities": row.entities,
+                "mcp_calls": row.mcp_calls,
+                "created_at": row.created_at.isoformat() + "Z",
+            }
+            for row in rows
+        ]
+    return {"items": items, "total": total}
+
+
+@app.get("/api/v1/evidence/list", tags=["举证"], summary="司法哈希链")
+def evidence_list(limit: int = Query(50, ge=1, le=200)) -> Dict[str, Any]:
+    with SessionLocal() as db:
+        total = db.query(JudicialEvidence).count()
+        rows = db.query(JudicialEvidence).order_by(JudicialEvidence.id.desc()).limit(limit).all()
+        items = [
+            {
+                "index": row.id,
+                "kind": row.kind,
+                "content": row.content,
+                "operator": row.operator,
+                "prev": row.prev_hash,
+                "hash": row.hash,
+                "ts": row.created_at.isoformat() + "Z",
+            }
+            for row in rows
+        ]
+        head = rows[0].hash if rows else "GENESIS"
+    return {"items": items, "total": total, "head_hash": head}
+
+
+@app.post("/api/v1/evidence/add", status_code=201, tags=["举证"], summary="固化一条证据")
+def evidence_add(payload: EvidenceAddRequest) -> Dict[str, Any]:
+    """服务端计算 SHA-256，保证链式哈希不依赖浏览器环境。"""
+    ts = datetime.now(timezone.utc)
+    with SessionLocal() as db:
+        last = db.query(JudicialEvidence).order_by(JudicialEvidence.id.desc()).first()
+        prev = last.hash if last else "GENESIS"
+        digest = hashlib.sha256(
+            "{}|{}|{}|{}|{}".format(prev, payload.kind, payload.content, payload.operator, ts.isoformat()).encode("utf-8")
+        ).hexdigest()
+        row = JudicialEvidence(
+            kind=payload.kind,
+            content=payload.content,
+            operator=payload.operator,
+            prev_hash=prev,
+            hash=digest,
+            created_at=ts.replace(tzinfo=None),
+        )
+        db.add(row)
+        db.commit()
+        db.refresh(row)
+        total = db.query(JudicialEvidence).count()
+        item = {
+            "index": row.id,
+            "kind": row.kind,
+            "content": row.content,
+            "operator": row.operator,
+            "prev": row.prev_hash,
+            "hash": row.hash,
+            "ts": row.created_at.isoformat() + "Z",
+        }
+    return {"item": item, "head_hash": digest, "total": total}
+
+
+@app.get("/api/v1/kb/cleaning-report", tags=["知识库"], summary="数据清洗报告")
+def kb_cleaning_report() -> Dict[str, Any]:
+    with SessionLocal() as db:
+        total = db.query(AntifraudKB).count()
+        by_category = db.query(AntifraudKB.category, func.count(AntifraudKB.id)).group_by(AntifraudKB.category).all()
+        by_risk = db.query(AntifraudKB.risk_level, func.count(AntifraudKB.id)).group_by(AntifraudKB.risk_level).all()
+    return {
+        "report": CLEANING_STATE.get("report"),
+        "ran_at": CLEANING_STATE.get("ran_at"),
+        "error": CLEANING_STATE.get("error"),
+        "connection": db_ping(),
+        "db": {
+            "total": total,
+            "categories": [{"name": name, "count": count} for name, count in by_category],
+            "risks": {name: count for name, count in by_risk},
+        },
+    }
+
+
+@app.post("/api/v1/kb/clean", tags=["知识库"], summary="重新执行清洗")
+def kb_clean(force: bool = Query(False, description="true 则清空重建")) -> Dict[str, Any]:
+    from scripts.clean_and_seed_db import run as seed_run
+
+    stats = seed_run(force=force)
+    CLEANING_STATE.update({"report": stats, "ran_at": time.time(), "error": None})
+    return {"report": stats, "connection": db_ping()}
 
 
 # ---------------------------------------------------------------------------
