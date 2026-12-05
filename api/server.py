@@ -691,6 +691,12 @@ def kb_evolve(payload: KbEvolveRequest) -> KbEvolveResponse:
     )
 
 
+class WebHarvestRequest(BaseModel):
+    query: str = Field(default="AI换脸 视频诈骗 最新案例 公安反诈", max_length=200)
+    limit: int = Field(default=6, ge=1, le=20)
+    use_llm: bool = Field(default=False, description="有 OPENAI_API_KEY 时可开启")
+
+
 @app.get(
     "/api/v1/kb/search",
     response_model=KbSearchResponse,
@@ -846,6 +852,40 @@ def evidence_add(payload: EvidenceAddRequest) -> Dict[str, Any]:
             "ts": row.created_at.isoformat() + "Z",
         }
     return {"item": item, "head_hash": digest, "total": total}
+
+
+@app.post(
+    "/api/v1/kb/web-harvest",
+    tags=["知识库"],
+    summary="联网采集最新视频诈骗案例",
+)
+def kb_web_harvest(payload: WebHarvestRequest) -> Dict[str, Any]:
+    """检索 → 结构化 → 去重入库 → 热更新 RAG。
+
+    网络受限时自动降级到内置扩展池，保证演示环境不报错；
+    运行期只写数据库与内存索引，不回写仓库 JSON（避免容器内改代码）。
+    """
+    try:
+        from scripts.web_harvest_kb import harvest
+    except Exception as exc:
+        logger.exception("导入采集脚本失败: %s", exc)
+        raise HTTPException(status_code=500, detail="采集脚本不可用：{}".format(exc)) from exc
+
+    try:
+        result = harvest(
+            query=payload.query,
+            limit=payload.limit,
+            use_llm=payload.use_llm,
+            write_json=False,
+            write_db=True,
+            refresh_rag=True,
+        )
+    except Exception as exc:
+        logger.exception("联网采集失败: %s", exc)
+        raise HTTPException(status_code=500, detail="采集失败：{}".format(exc)) from exc
+
+    result["kb"] = _kb_stats().model_dump()
+    return result
 
 
 @app.get("/api/v1/kb/cleaning-report", tags=["知识库"], summary="数据清洗报告")

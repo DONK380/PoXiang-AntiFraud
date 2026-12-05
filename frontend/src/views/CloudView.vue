@@ -73,6 +73,33 @@ onUnmounted(stopPolling);
 /* ---------------- 数据库与数据清洗 ---------------- */
 const cleaning = ref(null);
 const cleaningBusy = ref(false);
+const harvestQuery = ref("AI换脸 视频诈骗");
+const harvesting = ref(false);
+const harvestMsg = ref("");
+
+async function runHarvest() {
+  harvesting.value = true;
+  harvestMsg.value = "正在联网抓取并结构化…";
+  try {
+    const res = await fetch("/api/v1/kb/web-harvest", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ query: harvestQuery.value.trim() || "AI换脸 视频诈骗", limit: 6 })
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+    harvestMsg.value = `本次联网抓取 ${data.fetched} 条，去重后新增 ${data.inserted} 条（来源 ${data.source}）`;
+    await Promise.all([loadRecent(), loadCleaning(), refresh()]);
+    if (data.items?.length) {
+      searchQuery.value = data.items[0].scene;
+      await doSearch();
+    }
+  } catch (err) {
+    harvestMsg.value = `采集失败：${err.message}`;
+  } finally {
+    harvesting.value = false;
+  }
+}
 
 async function loadCleaning() {
   try {
@@ -462,6 +489,14 @@ onMounted(() => {
       检索命中 → 人工确认 → 一键沉淀 → 立刻被后续对话检索，形成自进化闭环。新增条目在进程内热更新，无需重启。
     </p>
 
+    <div class="harvest-row">
+      <input v-model="harvestQuery" placeholder="AI换脸 视频诈骗" @keydown.enter="runHarvest" />
+      <button class="btn primary" :disabled="harvesting" @click="runHarvest">
+        {{ harvesting ? "采集中…" : "🌐 一键联网采集最新视频诈骗案例" }}
+      </button>
+    </div>
+    <p v-if="harvestMsg" class="notice" style="margin: 0 0 6px">{{ harvestMsg }}</p>
+
     <div class="grid two" style="gap: 16px">
       <div>
         <label class="field">语义检索（字符 n-gram 向量 + 词法回退）</label>
@@ -524,6 +559,17 @@ onMounted(() => {
 </template>
 
 <style scoped>
+.harvest-row {
+  display: flex;
+  gap: 10px;
+  margin: 12px 0;
+  flex-wrap: wrap;
+}
+
+.harvest-row input {
+  flex: 1;
+  min-width: 220px;
+}
 .hit {
   padding: 10px;
   border: 1px solid var(--border);

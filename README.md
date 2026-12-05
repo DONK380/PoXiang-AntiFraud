@@ -62,6 +62,7 @@ docker compose up -d --build
 
 - **模型已预置**：11MB MediaPipe 模型随镜像分发，首次鉴伪约 **4 秒**（v5.0 之前需要等 85 秒下载）。
 - **数据自动落库**：启动时执行 ETL（去重 / 修分类 / 标准化风险）写入 `antifraud_kb`；鉴伪、蜜罐、举证记录同步入库。
+- **知识会自动生长**：飞轮页一键联网采集最新视频诈骗案例；GitHub Actions 每周一无人值守采集并回写仓库。
 - 首次构建 3–8 分钟（npm + pip 依赖全量下载），之后命中缓存约 20 秒。
 - 端口被占用、Docker 未启动等排错见 [Docker 部署](#-docker-部署从零到一) 第 9 节。
 
@@ -79,7 +80,7 @@ graph TD
 
     subgraph 智能体编排层
         API --> D1[LangGraph 状态机工作流]
-        D1 <--> D2[(ChromaDB<br/>320 条反诈话术 RAG)]
+        D1 <--> D2[(ChromaDB<br/>360 条反诈话术 RAG)]
         D1 --> D3[正则提取涉诈账号/链接]
     end
     
@@ -105,7 +106,7 @@ flowchart LR
     B2 --> C
     C -->|中高风险| D[LangGraph 蜜罐状态机]
     C -->|低风险| Z[放行并写入审计]
-    D <--> E[(ChromaDB<br/>320 条自进化库)]
+    D <--> E[(ChromaDB<br/>360 条自进化库)]
     D --> F[FastMCP 工具链]
     F --> G[Webhook 紧急告警<br/>飞书 / 钉钉 / 企微]
     F --> H[司法级 PDF 归档<br/>SHA-256 防篡改]
@@ -133,6 +134,7 @@ flowchart LR
 | `GET` | `/api/v1/kb/recent` | 最近沉淀条目 |
 | `GET` | `/api/v1/kb/cleaning-report` | 数据清洗统计 + 数据库连接状态 |
 | `POST` | `/api/v1/kb/clean` | 重新执行清洗（`?force=true` 清空重建） |
+| `POST` | `/api/v1/kb/web-harvest` | 联网采集最新视频诈骗案例（关键词 + 条数），去重入库并热更新 |
 | `GET` | `/api/v1/evidence/list` | 司法哈希链（按块倒序，含链头哈希） |
 | `POST` | `/api/v1/evidence/add` | 服务端计算 SHA-256 并固化一条证据 |
 
@@ -195,9 +197,11 @@ curl -X POST http://localhost:8080/api/v1/detect/video \
 
 | 环节 | 实现 |
 | :--- | :--- |
-| **离线语料** | `data/antifraud_kb.json`：**320 条 / 10 类**，统一字段 `id` / `category` / `scam_script` / `risk_level` / `counter_strategy` / `keywords`，由 `scripts/build_antifraud_kb.py` 可复现生成 |
+| **离线语料** | `data/antifraud_kb.json`：**360 条 / 10 类**（含 40 条 AIGC 视频诈骗专项存量），字段 `id` / `title` / `content` / `category` / `scam_script` / `risk_level` / `counter_strategy` / `keywords` |
 | **在线检索** | ChromaDB 内存实例 + 字符 n-gram 哈希向量（不下载 embedding 模型、不产生 `chroma_db/`）；同一份语料经 ETL 落入 `antifraud_kb` 供统计与清洗 |
 | **新套路沉淀** | 蜜罐页「沉淀上链」与观测台「知识飞轮」：一键从会话提炼 → 写入内存集合与 `antifraud_kb`（热更新，下一次检索即命中）→ 可导出 |
+| **联网采集** | 飞轮页「🌐 一键联网采集」或 `POST /api/v1/kb/web-harvest`：检索最新视频诈骗新闻 → 规则/LLM 结构化 → 去重入库 → RAG 热更新；网络受限自动降级内置扩展池 |
+| **定时进化** | `.github/workflows/kb_auto_harvest.yml`：每周一自动采集 → ETL 清洗 → `validate_kb.py` 校验 → 有新增则回写 `main` 并触发魔搭同步 |
 | **持续演进** | `.github/workflows/ci_and_evolve.yml`：push 与每周一定时触发，自动校验 JSON 结构与去重并执行 `pytest` |
 
 > 数据飞轮：`线上会话 → 人工确认 → 沉淀入库 → 导出合并 → CI 校验 → 下次部署生效`。
@@ -241,16 +245,19 @@ PoXiang-AntiFraud/
 ├── assets/
 │   └── demo/                     # 内置演示视频（370KB，随镜像分发）
 ├── data/
-│   ├── antifraud_kb.json         # 320 条反诈语料源文件
+│   ├── antifraud_kb.json         # 360 条反诈语料源文件（含 40 条 AIGC 视频专项）
 │   └── poxiang.db                # 运行时 SQLite（gitignore）
 ├── scripts/
 │   ├── clean_and_seed_db.py      # 清洗 + 入库（去重 / 修分类 / 标准化风险）
+│   ├── web_harvest_kb.py         # 联网采集 + 结构化 + 去重入库（API / CI 共用）
+│   ├── run_benchmark.py          # 本地基准评测（内存 / 抽取 P-R / 视频基线）
 │   ├── build_antifraud_kb.py     # 语料批量生成（80 场景 × 4 渠道）
 │   ├── prefetch_models.py        # 构建期预下载 11MB MediaPipe 模型
 │   └── validate_kb.py            # CI 校验：字段 / 规模 / 去重
 ├── .github/workflows/
 │   ├── ci_and_evolve.yml         # 校验 + 回归 + K8s 静态校验 + 镜像构建
-│   └── sync-modelscope.yml       # 推 main 后自动同步魔搭
+│   ├── sync-modelscope.yml       # 推 main 后自动同步魔搭
+│   └── kb_auto_harvest.yml       # 每周定时联网采集并回写知识库
 ├── tests/
 │   └── test_api.py               # FastAPI 接口用例（TestClient）
 ├── docs/images/                  # 界面预览截图（README 直接引用）
@@ -452,7 +459,7 @@ curl http://localhost:8080/health
 期望的关键字段：
 
 ```json
-{"status":"ok","version":"5.0.0","kb":{"documents":320,"categories":10}}
+{"status":"ok","version":"5.0.0","kb":{"documents":360,"categories":10}}
 ```
 
 **第三步：看界面**
@@ -581,7 +588,7 @@ docker pull python:3.11-slim
 能。不填 Key 时自动进入演示模式：RAG 检索 + 模板化反制话术 + 模拟告警，全链路可走通，只是不会真调用大模型。
 
 #### Q7：容器起来了，但 `docker compose ps` 一直 `starting`
-首次启动时 api 要初始化 ChromaDB（约 1.7 秒灌 320 条向量）并加载 MediaPipe，通常 30 秒内转 healthy。超过 2 分钟仍是 `starting`，看 `docker compose logs api` 是否有 Python 异常。
+首次启动时 api 要初始化 ChromaDB（约 0.4 秒灌 360 条向量）并加载 MediaPipe，通常 30 秒内转 healthy。超过 2 分钟仍是 `starting`，看 `docker compose logs api` 是否有 Python 异常。
 
 ---
 
@@ -619,7 +626,7 @@ docker pull python:3.11-slim
 
 ## 🔒 安全与工程化设计
 
-- **密钥零硬编码**：所有大模型 API Key 与告警 Webhook 均通过运行时侧边栏输入、`st.secrets` 或本地 `.env` 注入，源码中零敏感信息。
+- **密钥零硬编码**：大模型 API Key 与告警 Webhook 通过前端配置弹窗（仅存本机 localStorage）、环境变量 / 魔搭机密配置或本地 `.env` 注入，源码与镜像中零敏感信息。
 - **数据隐私隔离**：`.gitignore` 严格拦截本地测试视频（`*.mp4`）、生成的举证报告（`*.pdf`）及本地向量库缓存（`chroma_db/`）。
 - **跨平台云端适配**：针对 Linux 云端容器环境，通过 `opencv-python-headless` 以及 `pysqlite3-binary` 运行时动态替换，解决无头环境与 ChromaDB SQLite 版本冲突问题。
 
@@ -630,7 +637,7 @@ docker pull python:3.11-slim
 - [x] **v1.0**：完成初版暗黑风前端骨架、基础波形展示与 PDF 报告导出
 - [x] **v2.0**：接入真实 OpenCV + SciPy rPPG 频谱分析与 MediaPipe 物理破防检测
 - [x] **v3.0**：接入 ChromaDB RAG 知识库、LangGraph 蜜罐状态机与 FastMCP 外部工具链
-- [x] **v4.0**：320 条结构化反诈库、RAG 自进化飞轮、CI 自动校验、开源文档与效果截图
+- [x] **v4.0**：结构化反诈库（后扩充至 360 条）、RAG 自进化飞轮、CI 自动校验、开源文档与效果截图
 - [x] **v5.0**：FastAPI 微服务层（Swagger）、Docker 多服务编排、K8s Deployment/Service/HPA（2–6 副本）、CI 镜像构建验证
 
 ---
@@ -641,7 +648,7 @@ docker pull python:3.11-slim
 
 | 项 | 现状 | 影响 |
 | :--- | :--- | :--- |
-| 检索后端 | 进程内嵌入式 ChromaDB，重启回到 320 条基线 | 多副本之间不共享新增条目，属于单机边界 |
+| 检索后端 | 进程内嵌入式 ChromaDB，重启回到 360 条 JSON 基线 | 多副本之间不共享新增条目，属于单机边界 |
 | K8s | 清单通过 `kubeconform -strict` 静态校验，**未在真实集群 apply** | HPA 未经真实压测，属「生产清单就绪」而非「已验证」 |
 | 并发 | uvicorn 单 worker + CPU 密集推理 | 2 核下单容器约 3–5 路并发鉴伪即打满 |
 | 鉴权 | API 无鉴权 | 公网部署需自行加网关 / Basic Auth |
