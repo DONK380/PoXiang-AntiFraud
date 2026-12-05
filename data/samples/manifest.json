@@ -1,0 +1,83 @@
+{
+  "source": "face_sample_12s.mp4",
+  "fps": 12.0,
+  "resolution": [
+    480,
+    270
+  ],
+  "count": 8,
+  "items": [
+    {
+      "file": "01_normal_natural.mp4",
+      "size_mb": 1.88,
+      "id": "normal-natural",
+      "name": "正常真人 · 自然光照",
+      "kind": "normal",
+      "expected": "低风险（实测 14.2）",
+      "desc": "正脸、光线均匀、12 秒。作为所有异常样本的基线。"
+    },
+    {
+      "file": "02_normal_slight_turn.mp4",
+      "size_mb": 1.69,
+      "id": "normal-turn",
+      "name": "正常真人 · 轻微转头",
+      "kind": "normal",
+      "expected": "低风险（实测 14.0）",
+      "desc": "整体 ±3° 缓慢转头，真人做这个动作不会掉关键点。"
+    },
+    {
+      "file": "03_deepfake_edge_flicker.mp4",
+      "size_mb": 1.77,
+      "id": "fake-flicker",
+      "name": "AI 换脸 · 边缘闪烁跳帧",
+      "kind": "anomaly",
+      "expected": "中风险（实测 52.9）",
+      "desc": "每 4 帧面部区域位移 6 像素，模拟换脸接缝抖动与跳帧。"
+    },
+    {
+      "file": "04_hand_occlusion.mp4",
+      "size_mb": 1.92,
+      "id": "occlusion",
+      "name": "手掌遮脸 · 关键点穿模",
+      "kind": "anomaly",
+      "expected": "高风险（实测 64.9）",
+      "desc": "中段约 2.7 秒整只手盖住面部，模拟遮挡攻击下关键点丢失。"
+    },
+    {
+      "file": "05_static_photo.mp4",
+      "size_mb": 0.23,
+      "id": "static",
+      "name": "静态照片翻拍 · 无心跳",
+      "kind": "anomaly",
+      "expected": "高风险（实测 72.0）",
+      "desc": "整段复用首帧，像素完全不变，rPPG 提不到任何脉搏。"
+    },
+    {
+      "file": "06_profile_side.mp4",
+      "size_mb": 1.92,
+      "id": "profile",
+      "name": "大角度侧脸 · 贴图错位",
+      "kind": "anomaly",
+      "expected": "中风险（实测 57.7）",
+      "desc": "压缩 + 旋转 10°，并周期性错位面部贴图。"
+    },
+    {
+      "file": "07_low_quality.mp4",
+      "size_mb": 0.89,
+      "id": "low-quality",
+      "name": "低画质强压缩 · 信号噪声",
+      "kind": "anomaly",
+      "expected": "中风险（实测 58.1）",
+      "desc": "缩到 200 宽再放大，逐帧 JPEG 质量 18，模拟多次转发后的视频。"
+    },
+    {
+      "file": "08_high_freq_flicker.mp4",
+      "size_mb": 1.8,
+      "id": "flicker",
+      "name": "高频闪烁 · 波形污染",
+      "kind": "anomaly",
+      "expected": "中风险（实测 53.5）",
+      "desc": "逐帧 ±16% 亮度随机抖动，并每 5 帧插入重复帧。"
+    }
+  ]
+}

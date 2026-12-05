@@ -1,5 +1,5 @@
 <script setup>
-import { computed, nextTick, onMounted, ref, watch } from "vue";
+import { computed, nextTick, onActivated, onMounted, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { modelConfig, openConfig } from "../composables/useConfig";
 import ReportModal from "../components/ReportModal.vue";
@@ -15,11 +15,50 @@ const DRILL = [
   "记一下：卡号 6222 0202 0011 8899 356，户名陈某某，开户行 XX 银行 XX 支行。转完把回单截图发我，这事不要跟任何人说。"
 ];
 
-const presets = [
-  { label: "冒充公检法", text: DRILL[0] },
-  { label: "刷单返利", text: "加我微信领任务，先垫付 299 元下单，完成后连本带利返你 380，链接 http://t.cn/A6xk9abc" },
-  { label: "冒充客服退款", text: "您的快递丢失了，我们双倍赔付，请提供银行卡号和短信验证码，客服电话 400-8123-456" }
+const SCENARIOS = [
+  {
+    key: "police",
+    label: "冒充公检法",
+    pool: [
+      "我是市公安局经侦支队的，你名下银行卡涉嫌洗钱，请把钱转到安全账户 6222 0202 0011 8899 356，核查完原路退回。",
+      "这里是检察院，你已被列入通缉名单，需要缴纳 5 万元保证金到 6217 0012 3456 7890 自证清白。",
+      "我是反诈中心民警，你的身份证在异地开了涉案账户，先加我微信 13800138000 发材料过来。",
+      "你涉嫌一起跨国洗钱案，资产已被冻结，必须马上把存款转入安全账户 6228 4801 2345 6789 012，否则今晚拘捕。",
+      "我是法院执行局的，你有笔罚款没缴，登录 http://case-pay.top/refund 输入卡号就能处理。",
+      "公安部专案组，你的手机号被用于诈骗，需要电话笔录，全程保密，先把 3 万元转到 6222 0202 0099 8877 665。",
+      "我是经侦支队王警官，工号 05812，你的账户涉嫌洗钱，请拨 400-8123-456 转 3 分机核实。"
+    ]
+  },
+  {
+    key: "brush",
+    label: "刷单返利",
+    pool: [
+      "加我微信领任务，先垫付 299 元下单，完成后连本带利返你 380，链接 http://t.cn/A6xk9abc",
+      "我们平台招点赞员，日结 200，先做一单试试，垫付 158 到 6217 0012 3456 7890，马上返 190。",
+      "新任务来了，这是连单，要做完三单才结算，你先垫 888，做完一起返 1200，客服 400-8123-456。",
+      "下载这个 APP 接单 https://task-88.vip/invite，注册后充值 500 激活账户，佣金 15%。",
+      "你上一单操作失误导致账户冻结，需要充值 3000 解冻，转到 6228 4801 2345 6789 012，解冻后全额退回。",
+      "帮商家刷个销量，一单 30，做完立返，加 QQ 群 95123456 领任务。",
+      "系统检测到你漏单，保证金 2000 必须补齐，否则之前垫付的钱不退，卡号 6217 0012 3456 7890。"
+    ]
+  },
+  {
+    key: "service",
+    label: "冒充客服退款",
+    pool: [
+      "您的快递丢失了，我们双倍赔付，请提供银行卡号和短信验证码，客服电话 400-8123-456。",
+      "我是平台客服，您买的商品有质量问题，现在给您三倍赔付，请加微信 13800138000 办理。",
+      "您的百万保障即将扣费，需要手动关闭，点这个链接 http://vip-close.top/xz 操作。",
+      "退款需要验证银行卡，请把卡号 6217 0012 3456 7890 和收到的验证码报给我。",
+      "我是银行客服，您的账户异常已被冻结，请拨打 95-888 转人工核验身份。",
+      "您的订单被误设成代理商，每月扣 500，需要配合取消，先转 1 元测试账户 6228 4801 2345 6789 012。",
+      "理赔款已审批，需要您开启屏幕共享我远程指导，客服 400-8123-456。"
+    ]
+  }
 ];
+
+const lastPick = ref({});
+const scenarioBusy = ref("");
 
 const saved = loadState("honeypot", { messages: [], result: null, turns: [], turnIndex: 0, sessionId: "" });
 
@@ -55,8 +94,24 @@ function persist() {
   });
 }
 
-function usePreset(p) {
-  input.value = p.text;
+function pickLine(scenario) {
+  const pool = scenario.pool;
+  const avoid = lastPick.value[scenario.key];
+  const candidates = pool.length > 1 ? pool.filter((line) => line !== avoid) : pool;
+  const line = candidates[Math.floor(Math.random() * candidates.length)];
+  lastPick.value = { ...lastPick.value, [scenario.key]: line };
+  return line;
+}
+
+async function runScenario(scenario) {
+  if (loading.value || drilling.value) return;
+  scenarioBusy.value = scenario.key;
+  try {
+    await sendText(pickLine(scenario));
+    toast.value = `已随机抽取「${scenario.label}」话术，右侧可看到实体、MCP 调用与状态流转`;
+  } finally {
+    scenarioBusy.value = "";
+  }
 }
 
 async function chatOnce(text) {
@@ -82,18 +137,17 @@ async function chatOnce(text) {
   return data;
 }
 
-async function send() {
-  const text = input.value.trim();
-  if (!text || loading.value) return;
+async function sendText(text) {
+  const clean = (text || "").trim();
+  if (!clean || loading.value) return;
 
-  messages.value.push({ role: "scam", content: text });
-  input.value = "";
+  messages.value.push({ role: "scam", content: clean });
   loading.value = true;
   error.value = "";
   scrollToEnd();
 
   try {
-    const data = await chatOnce(text);
+    const data = await chatOnce(clean);
     result.value = data;
     turns.value.push({ intent: data.intent, confidence: data.confidence });
     messages.value.push({ role: "ai", content: data.reply });
@@ -105,6 +159,13 @@ async function send() {
   } finally {
     loading.value = false;
   }
+}
+
+async function send() {
+  const text = input.value.trim();
+  if (!text) return;
+  input.value = "";
+  await sendText(text);
 }
 
 async function runDrill() {
@@ -272,12 +333,24 @@ const reportSections = computed(() => {
 
 watch([messages, result, turnIndex], persist, { deep: true });
 
-onMounted(() => {
+function consumeIncoming() {
   if (route.query.from === "liveness" && !messages.value.length) {
     toast.value = "已从活体鉴伪转入：可点「⚡ 一键 AI 对话」让蜜罐与骗子周旋";
   }
-  scrollToEnd();
-});
+  if (route.query.test) {
+    const payload = loadState("hp.test", null);
+    if (payload && payload.text) {
+      clearState("hp.test");
+      toast.value = `已从知识飞轮带入「${payload.scene || "检索话术"}」，正在发送…`;
+      sendText(payload.text);
+    }
+  }
+}
+
+onMounted(consumeIncoming);
+onActivated(consumeIncoming);
+
+onMounted(scrollToEnd);
 </script>
 
 <template>
@@ -319,7 +392,7 @@ onMounted(() => {
 
       <div ref="scrollBox" class="chat-scroll">
         <p v-if="!messages.length" class="dim" style="margin: auto">
-          先用下面的预设，或粘贴一段真实话术
+          点下面的场景按钮，或粘贴一段真实话术
         </p>
         <div v-for="(m, i) in messages" :key="i" class="bubble" :class="m.role">
           <span class="who">{{ m.role === "scam" ? "骗子" : "AI 替身" }}</span>
@@ -331,9 +404,19 @@ onMounted(() => {
         </div>
       </div>
 
-      <div style="display: flex; gap: 8px; flex-wrap: wrap; margin: 12px 0">
-        <button v-for="p in presets" :key="p.label" class="btn ghost" style="padding: 6px 10px; font-size: 12px" @click="usePreset(p)">
-          {{ p.label }}
+      <div class="scenario-hint">
+        点击下方任意诈骗场景，一键模拟骗子发话并观察 AI 蜜罐反制全流程（实体提取 → MCP 调用 → 状态流转）
+      </div>
+      <div style="display: flex; gap: 8px; flex-wrap: wrap; margin: 10px 0">
+        <button
+          v-for="sc in SCENARIOS"
+          :key="sc.key"
+          class="btn ghost scenario-btn"
+          :disabled="loading || drilling"
+          @click="runScenario(sc)"
+        >
+          <span class="sc-label">{{ sc.label }}</span>
+          <span class="sc-meta">{{ sc.pool.length }} 条话术 · 随机</span>
         </button>
       </div>
 

@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import os
 import sys
@@ -59,9 +60,14 @@ if str(PROJECT_ROOT) not in sys.path:
 logger = logging.getLogger("poxiang.api")
 
 FRONTEND_DIST = PROJECT_ROOT / "frontend" / "dist"
-# 演示样本优先取仓库内置 assets/demo（随镜像分发），退化到本地 test_samples
-_BUILTIN_SAMPLES = PROJECT_ROOT / "assets" / "demo"
-SAMPLES_DIR = _BUILTIN_SAMPLES if _BUILTIN_SAMPLES.is_dir() else PROJECT_ROOT / "test_samples"
+# 演示样本优先取 data/samples（2 正常 + 6 异常的内置对照库），再退化到 assets/demo / test_samples
+_SAMPLE_CANDIDATES = (
+    PROJECT_ROOT / "data" / "samples",
+    PROJECT_ROOT / "assets" / "demo",
+    PROJECT_ROOT / "test_samples",
+)
+SAMPLES_DIR = next((d for d in _SAMPLE_CANDIDATES if d.is_dir()), PROJECT_ROOT / "test_samples")
+SAMPLE_MANIFEST = SAMPLES_DIR / "manifest.json"
 
 ALLOWED_SUFFIXES = {".mp4", ".mov", ".avi", ".mkv", ".webm"}
 MAX_UPLOAD_BYTES = 500 * 1024 * 1024  # 与 Streamlit 侧 maxUploadSize 保持一致
@@ -470,6 +476,13 @@ def _combined_risk(liveness, physical) -> tuple:
     signal_gap = 100.0 * (1.0 - float(liveness.quality))
     physical_risk = float(physical.risk_score) if physical is not None else 50.0
     risk = max(0.0, min(100.0, 0.7 * physical_risk + 0.3 * signal_gap))
+
+    # 生理信号缺失是决定性证据：静态图、冻结帧、纯图片翻拍都拿不到血流
+    if getattr(liveness, "static_scene", False):
+        risk = max(risk, 72.0)
+    elif float(liveness.quality) < 0.35:
+        # 信号质量过低时结论不可靠，至少提示人工复核
+        risk = max(risk, 32.0)
     if risk >= 60:
         verdict = "高风险 · 高度疑似合成或物理攻击"
     elif risk >= 30:
@@ -709,6 +722,9 @@ async def honeypot_chat(payload: ChatRequest) -> ChatResponse:
             "cards": list(entities.get("cards", [])),
             "links": list(entities.get("links", [])),
             "phones": list(entities.get("phones", [])),
+            "service_phones": list(entities.get("service_phones", [])),
+            "accounts": list(entities.get("accounts", [])),
+            "keywords": list(entities.get("keywords", [])),
         },
         mcp_calls=list(result.get("mcp_calls", [])),
         trace=list(result.get("trace", [])),
@@ -942,6 +958,52 @@ def kb_web_harvest(payload: WebHarvestRequest) -> Dict[str, Any]:
 
     result["kb"] = _kb_stats().model_dump()
     return result
+
+
+@app.get("/api/v1/samples", tags=["鉴伪"], summary="内置对照样本库")
+def list_samples() -> Dict[str, Any]:
+    """返回内置样本清单（正常 / 异常两类，含预期风险），供前端一键切换对比。"""
+    if not SAMPLE_MANIFEST.is_file():
+        legacy = SAMPLES_DIR / "face_sample_12s.mp4"
+        items = (
+            [
+                {
+                    "file": legacy.name,
+                    "name": "内置演示样本",
+                    "kind": "normal",
+                    "expected": "低风险",
+                    "desc": "默认真人样本",
+                    "size_mb": round(legacy.stat().st_size / (1024 * 1024), 2),
+                }
+            ]
+            if legacy.is_file()
+            else []
+        )
+        return {"count": len(items), "items": items, "source": SAMPLES_DIR.name}
+
+    try:
+        manifest = json.loads(SAMPLE_MANIFEST.read_text(encoding="utf-8"))
+    except Exception as exc:
+        logger.exception("读取样本清单失败: %s", exc)
+        return {"count": 0, "items": [], "source": SAMPLES_DIR.name, "error": str(exc)}
+
+    items = []
+    for item in manifest.get("items", []):
+        path = SAMPLES_DIR / str(item.get("file", ""))
+        if not path.is_file():
+            continue
+        entry = dict(item)
+        entry["url"] = "/samples/{}".format(path.name)
+        entry.setdefault("size_mb", round(path.stat().st_size / (1024 * 1024), 2))
+        items.append(entry)
+
+    return {
+        "count": len(items),
+        "items": items,
+        "source": SAMPLES_DIR.name,
+        "resolution": manifest.get("resolution"),
+        "fps": manifest.get("fps"),
+    }
 
 
 @app.get("/api/v1/kb/cleaning-report", tags=["知识库"], summary="数据清洗报告")

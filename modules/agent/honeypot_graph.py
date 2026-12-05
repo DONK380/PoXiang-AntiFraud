@@ -62,6 +62,17 @@ DOMAIN_RE = re.compile(
     re.IGNORECASE,
 )
 PHONE_RE = re.compile(r"(?<!\d)(1[3-9]\d{9})(?!\d)")
+SERVICE_PHONE_RE = re.compile(r"(?<!\d)((?:400|800)[- ]?\d{3,4}[- ]?\d{3,4}|95\d{3,5})(?!\d)")
+# 必须带冒号或空格分隔：避免「户名是单位还是个人」这种反问句被误提取成户名
+ACCOUNT_RE = re.compile(
+    r"(?:户名|户主|收款人|开户名|姓名|账号名)\s*[：:]\s*([\u4e00-\u9fa5]{2,4})"
+)
+KEYWORD_RE = re.compile(
+    r"安全账户|验证码|屏幕共享|资金核查|保证金|刷单|返利|垫付|理赔|退款|征信|通缉|洗钱|冻结"
+)
+
+# 命中这些意图时，即使暂时没有实体，也要跑一遍话术库比对与风险画像
+HIGH_RISK_INTENT_HINTS = ("公检法", "军警", "客服", "刷单", "投资")
 
 
 class HoneypotState(TypedDict, total=False):
@@ -132,7 +143,37 @@ def extract_entities(text: str) -> Dict:
         if number not in phones:
             phones.append(number)
 
-    return {"cards": cards, "links": links, "phones": phones}
+    service_phones = []
+    for match in SERVICE_PHONE_RE.finditer(text or ""):
+        number = re.sub(r"[- ]", "", match.group(1))
+        if number not in service_phones:
+            service_phones.append(number)
+
+    accounts = []
+    for match in ACCOUNT_RE.finditer(text or ""):
+        name = match.group(1)
+        if name in ("单位", "个人", "公司", "银行", "本人", "对方"):
+            continue
+        if name not in accounts:
+            accounts.append(name)
+
+    keywords = list(dict.fromkeys(KEYWORD_RE.findall(text or "")))
+
+    return {
+        "cards": cards,
+        "links": links,
+        "phones": phones,
+        "service_phones": service_phones,
+        "accounts": accounts,
+        "keywords": keywords,
+    }
+
+
+def has_scam_signal(entities: Dict, intent: str = "") -> bool:
+    """任一涉诈实体，或意图属于高危类别，都算「有信号」，需要走 MCP 链。"""
+    if any(entities.get(key) for key in ("cards", "links", "phones", "service_phones", "accounts")):
+        return True
+    return any(hint in (intent or "") for hint in HIGH_RISK_INTENT_HINTS)
 
 
 REPLY_TEMPLATES = {
@@ -288,23 +329,34 @@ def _node_extract(state: HoneypotState) -> Dict:
         state,
         "GRAPH",
         "extract_entities",
-        "提取到 {} 个实体（卡号 {} / 链接 {} / 手机号 {}）".format(
-            found, len(entities["cards"]), len(entities["links"]), len(entities["phones"])
+        "提取到 {} 个线索（卡号 {} / 链接 {} / 手机号 {} / 客服号 {} / 户名 {} / 关键词 {}）".format(
+            found,
+            len(entities["cards"]),
+            len(entities["links"]),
+            len(entities["phones"]),
+            len(entities["service_phones"]),
+            len(entities["accounts"]),
+            len(entities["keywords"]),
         ),
     )
     return {"entities": entities}
 
 
 def _node_act(state: HoneypotState) -> Dict:
-    """调用 MCP 工具链：威胁情报校验 + 高危时紧急告警。"""
+    """命中任意涉诈线索或高危意图，就跑完整的 MCP 工具链。"""
     config = state.get("config") or {}
     entities = state.get("entities") or {}
+    intent = state.get("intent", "")
     calls: List[Dict] = []
-    targets = list(entities.get("cards", [])) + list(entities.get("links", []))
-    if not targets:
-        return {"mcp_calls": calls}
 
-    for target in targets[:3]:
+    targets: List[str] = []
+    for key in ("cards", "links", "phones", "service_phones"):
+        for value in entities.get(key, [])[:2]:
+            if value not in targets:
+                targets.append(value)
+
+    high_risk_hit = False
+    for target in targets[:2]:
         call = _call_mcp(
             state,
             "check_threat_intel",
@@ -313,20 +365,69 @@ def _node_act(state: HoneypotState) -> Dict:
         )
         calls.append(call)
         risk = (call.get("result") or {}).get("risk", "unknown") if call.get("ok") else "unknown"
-
         if risk == "high":
-            alert = _call_mcp(
+            high_risk_hit = True
+            calls.append(
+                _call_mcp(
+                    state,
+                    "send_emergency_alert",
+                    {
+                        "risk_level": "high",
+                        "account": target,
+                        "webhook_url": (config or {}).get("webhook", ""),
+                        "context": "蜜罐会话命中高危涉诈账号：{}".format(intent),
+                    },
+                    "MCP 紧急告警 {}".format(_mask(target)),
+                )
+            )
+
+    # 话术库比对：骗子原话与内置套路库对齐，给出类别与相似度
+    match_call = _call_mcp(
+        state,
+        "match_scam_script",
+        {"utterance": state.get("utterance", ""), "intent": intent, "top_k": 3},
+        "MCP 涉诈话术库比对",
+    )
+    calls.append(match_call)
+    best = (match_call.get("result") or {}).get("best") if match_call.get("ok") else None
+    if best:
+        _trace(
+            state,
+            "GRAPH",
+            "match_scam_script",
+            "最接近「{}」，相似度 {:.0%}".format(best.get("category", ""), float(best.get("similarity", 0))),
+        )
+
+    # 风险画像：把意图与实体数量汇总成一个等级
+    profile_call = _call_mcp(
+        state,
+        "rate_risk_profile",
+        {
+            "intent": intent,
+            "cards": len(entities.get("cards", [])),
+            "links": len(entities.get("links", [])),
+            "phones": len(entities.get("phones", [])) + len(entities.get("service_phones", [])),
+        },
+        "MCP 风险画像评级",
+    )
+    calls.append(profile_call)
+
+    level = (profile_call.get("result") or {}).get("risk_level") if profile_call.get("ok") else ""
+    if level == "high" and not high_risk_hit:
+        anchor = targets[0] if targets else "会话-{}".format(state.get("turn_index", 0))
+        calls.append(
+            _call_mcp(
                 state,
                 "send_emergency_alert",
                 {
                     "risk_level": "high",
-                    "account": target,
+                    "account": anchor,
                     "webhook_url": (config or {}).get("webhook", ""),
-                    "context": "蜜罐会话命中高危涉诈账号：{}".format(state.get("intent", "")),
+                    "context": "风险画像判定高危：{}".format(intent),
                 },
-                "MCP 紧急告警 {}".format(_mask(target)),
+                "MCP 紧急告警（画像触发）",
             )
-            calls.append(alert)
+        )
 
     return {"mcp_calls": calls}
 
@@ -381,7 +482,7 @@ def _mask(target: str) -> str:
 
 def _route_after_extract(state: HoneypotState) -> str:
     entities = state.get("entities") or {}
-    return "act" if (entities.get("cards") or entities.get("links")) else "end"
+    return "act" if has_scam_signal(entities, state.get("intent", "")) else "end"
 
 
 # ---------------------------------------------------------------------------
@@ -414,7 +515,7 @@ def _run_linear(state: Dict) -> Dict:
     """LangGraph 不可用时的顺序执行兜底。"""
     for node in (_node_detect, _node_retrieve, _node_compose, _node_extract):
         state.update(node(state))
-    if (state.get("entities") or {}).get("cards") or (state.get("entities") or {}).get("links"):
+    if has_scam_signal(state.get("entities") or {}, state.get("intent", "")):
         state.update(_node_act(state))
     return state
 
@@ -433,7 +534,14 @@ def run_turn(
         "turn_index": turn_index,
         "trace": [],
         "mcp_calls": [],
-        "entities": {"cards": [], "links": [], "phones": []},
+        "entities": {
+            "cards": [],
+            "links": [],
+            "phones": [],
+            "service_phones": [],
+            "accounts": [],
+            "keywords": [],
+        },
     }
 
     graph = build_graph()
@@ -457,6 +565,9 @@ def run_dialogue(utterances: List[str], config: Optional[Dict] = None) -> Dict:
     cards: List[str] = []
     links: List[str] = []
     phones: List[str] = []
+    service_phones: List[str] = []
+    accounts: List[str] = []
+    keywords: List[str] = []
     history: List[Dict] = []
 
     for index, text in enumerate(utterances):
@@ -479,12 +590,22 @@ def run_dialogue(utterances: List[str], config: Optional[Dict] = None) -> Dict:
         cards.extend([c for c in entities.get("cards", []) if c not in cards])
         links.extend([l for l in entities.get("links", []) if l not in links])
         phones.extend([p for p in entities.get("phones", []) if p not in phones])
+        service_phones.extend([p for p in entities.get("service_phones", []) if p not in service_phones])
+        accounts.extend([a for a in entities.get("accounts", []) if a not in accounts])
+        keywords.extend([k for k in entities.get("keywords", []) if k not in keywords])
 
     return {
         "turns": turns,
         "trace": trace,
         "mcp_calls": mcp_calls,
-        "entities": {"cards": cards, "links": links, "phones": phones},
+        "entities": {
+            "cards": cards,
+            "links": links,
+            "phones": phones,
+            "service_phones": service_phones,
+            "accounts": accounts,
+            "keywords": keywords,
+        },
         "engine": "LangGraph" if LANGGRAPH_AVAILABLE else "linear-fallback",
         "rag_backend": rag_store.get_store().backend if hasattr(rag_store, "get_store") else "unknown",
     }

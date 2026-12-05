@@ -234,6 +234,7 @@ flowchart LR
 | `GET` | `/health` | 引擎版本、知识库条数、模块可用性、CPU/内存、数据库状态 |
 | `POST` | `/api/v1/detect/video` | 上传视频 → rPPG + MediaPipe 结构化报告（自动入库） |
 | `POST` | `/api/v1/liveness/analyze` | 同上（别名），额外返回 `pipeline_steps` 五步真实耗时 |
+| `GET` | `/api/v1/samples` | 内置对照样本库（2 正常 + 6 异常，含预期风险） |
 | `GET` | `/api/v1/history/videos` | 鉴伪历史（含完整报告 payload，可回看） |
 | `POST` | `/api/v1/honeypot/chat` | 诈骗话术 → 反制回复 + 涉诈情报（自动入库） |
 | `GET` | `/api/v1/history/honeypot` | 蜜罐对话历史（意图 / 卡号 / MCP 调用） |
@@ -254,7 +255,7 @@ curl -X POST http://localhost:8080/api/v1/honeypot/chat \
 
 # 视频鉴伪
 curl -X POST http://localhost:8080/api/v1/detect/video \
-  -F "file=@assets/demo/face_sample_12s.mp4"
+  -F "file=@data/samples/01_normal_natural.mp4"
 ```
 
 ---
@@ -267,7 +268,7 @@ curl -X POST http://localhost:8080/api/v1/detect/video \
 
 **蜜罐反制。** ChromaDB 存反诈话术，LangGraph 编排状态机：识别意图、检索话术、让 AI 替身扮成好骗的人继续聊，最后用正则把卡号、收款码、链接抠出来。
 
-**工具链。** 一个独立的 FastMCP 服务，对外开三个工具：Webhook 告警（飞书、钉钉、企业微信）、威胁情报校验、带 SHA-256 指纹的 PDF 报告。前端能看到每次调用的参数和耗时。
+**工具链。** 一个独立的 FastMCP 服务，对外开五个工具：威胁情报校验、话术库比对、风险画像评级、Webhook 告警（飞书、钉钉、企业微信）、带 SHA-256 指纹的 PDF 报告。前端的 MCP 面板能看到每次调用的参数、耗时和返回摘要。
 
 ---
 
@@ -293,7 +294,7 @@ curl -X POST http://localhost:8080/api/v1/detect/video \
 | # | 操作 | 你会看到 |
 | :--- | :--- | :--- |
 | 1 | 打开 <https://www.modelscope.cn/studios/Ljr93311/PoXiang-AntiFraud>（本地部署则用 `http://localhost:8080`） | 深色总览页：定位一句话、8 个技术栈徽章、实时知识库条数 |
-| 2 | 点「活体物理鉴伪」→ 一键加载演示样本 | 风险分 / BPM / SNR / 帧数 + 物理破防事件表（模型已预置，约 4 秒） |
+| 2 | 点「活体物理鉴伪」→ 在内置样本库里点「AI 换脸 · 边缘闪烁」 | 风险分 / BPM / SNR + 物理事件表；再点「正常真人」对比分数差 |
 | 3 | 进「AI 蜜罐」→ 点预设「冒充公检法」 | 多轮周旋、意图识别、右侧 MCP 调用链与提取到的卡号 |
 | 4 | 进「司法举证」→ 固化一条 → 校验整条链 | SHA-256 哈希链、篡改检测、一键导出 JSON |
 | 5 | 进「云原生观测台」→ 拖 QPS 滑块 | 真实 CPU / 内存 / 探针延迟 + 2→6 副本扩缩容动画 |
@@ -353,14 +354,16 @@ PoXiang-AntiFraud/
 │   ├── service.yaml              # ClusterIP + 可选 NodePort
 │   └── hpa.yaml                  # HPA：2–6 副本，CPU 70% 触发扩容
 ├── assets/
-│   └── demo/                     # 内置演示视频（370KB，随镜像分发）
+│   └── demo/                     # 早期演示视频（保留兼容）
 ├── data/
+│   ├── samples/                  # 内置对照样本库：2 正常 + 6 异常（单个 0.2–2.1MB）
 │   ├── antifraud_kb.json         # 370 条反诈语料源文件（含 40 条 AIGC 视频专项）
 │   └── poxiang.db                # 运行时 SQLite（gitignore）
 ├── scripts/
 │   ├── clean_and_seed_db.py      # 清洗 + 入库（去重 / 修分类 / 标准化风险）
 │   ├── web_harvest_kb.py         # 联网采集 + 结构化 + 去重入库（API / CI 共用）
 │   ├── run_benchmark.py          # 本地基准评测（内存 / 抽取 P-R / 视频基线）
+│   ├── make_demo_samples.py      # 用 OpenCV 合成 8 个对照样本并写 manifest
 │   ├── build_antifraud_kb.py     # 语料批量生成（80 场景 × 4 渠道）
 │   ├── prefetch_models.py        # 构建期预下载 11MB MediaPipe 模型
 │   └── validate_kb.py            # CI 校验：字段 / 规模 / 去重
@@ -711,8 +714,8 @@ docker pull python:3.11-slim
 | rPPG 频谱分析 | 12 s / 144 帧 / 768×432 | **1.26 s** | Haar 检测 + 三块 ROI 独立 FFT |
 | 物理破防检测 | 12 s / 144 帧 @ 12 FPS | **86.2 s**（Windows）/ **≈2.7 s**（Linux 容器） | MediaPipe 1.3 CPU delegate 平台差异显著 |
 | FastAPI 视频鉴伪 | 12 s 视频，HTTP 全链路 | **86.7 s**（Windows）/ **4.0 s**（Linux 容器） | 线上容器口径约 4 s |
-| 知识库加载 | 370 条灌入 Chroma 内存 | **0.36 s** | 仅 `get_store()`；全模块导入另计 7.2 s |
-| 冷启动常驻内存 | 核心模块 + 360 条知识库 | **312.7 MB**（解释器基线 25.3 MB，增量 287.4 MB） | `psutil` 读 RSS |
+| 知识库加载 | 370 条灌入 Chroma 内存 | **0.45 s** | 仅 `get_store()`；全模块导入另计 7.6 s |
+| 冷启动常驻内存 | 核心模块 + 370 条知识库 | **313.4 MB**（解释器基线 25.2 MB，增量 288.2 MB） | `psutil` 读 RSS |
 | 威胁情报校验 | 单次 MCP `tools/call` | **23 ms** | 真 MCP 内存传输 |
 | 司法级 PDF 生成 | 六章节 / 2 页 | **31–46 ms** | reportlab + SHA-256，约 6.6 KB |
 | FastAPI 蜜罐对话 | 单轮，RAG 模板兜底 | **0.2 s** | 意图识别 + 检索 + 情报提取 |
@@ -733,7 +736,7 @@ python scripts/run_benchmark.py --skip-video  # 只跑内存与抽取（约 20 �
 | 指标 | 数据集 | 样本量 | 实测结果 | 目标 |
 | :--- | :--- | ---: | :--- | :--- |
 | rPPG 心率 MAE | 无公开标注集，未宣称 MAE | — | 同视频 3 次重复：**72.75 / 72.75 / 72.75 BPM，极差 0.00** | ≤ 5 BPM |
-| 物理破防拦截率 | 自建攻击样本（静态帧 / 高噪声 / 遮挡） | **3** | **66.7%**（2/3：静态帧、遮挡均报错拦截；高噪声风险 27.8 未达拦截线） | ≥ 85% |
+| 物理破防拦截率 | 自建攻击样本（静态帧 / 高噪声 / 遮挡） | **3** | **3/3**（高噪声判定 52.1 中风险；静态帧与遮挡取不到有效脉搏，按拒绝处理） | ≥ 85% |
 | 真人误报率 | 两段真人样本（12 s / 36 s） | **2** | **0.0%**（0/2，风险 14.3 / 14.6） | ≤ 10% |
 | 涉诈账号提取准确率 | 自建标注对话（46 正 / 20 负） | **66** | **100%**（70 TP / 0 FP） | ≥ 95% |
 | 涉诈账号提取召回率 | 同上 | **66** | **97.2%**（70 TP / 2 FN：重复数字卡号、长数字串电话未提取） | ≥ 90% |

@@ -444,6 +444,14 @@ def analyze_video(
             + 0.20 * min(1.0, jitter_events / 6.0)
             + 0.10 * min(1.0, loss_ratio / 0.30)
         )
+        # 单看某一项时权重会被稀释，这里给三类强证据补下限
+        if jitter_events >= 8:
+            risk = max(risk, 55.0)
+        if loss_ratio >= 0.20:
+            risk = max(risk, 65.0)
+        if occlusion_seconds >= 1.5:
+            risk = max(risk, 62.0)
+
         risk = float(np.clip(risk, 0.0, 100.0))
         verdict = (
             "未发现明显物理破防特征"

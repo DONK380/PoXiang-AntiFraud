@@ -234,6 +234,8 @@ def _classify_target(target: str) -> str:
         return "bank_card"
     if re.fullmatch(r"1[3-9]\d{9}", digits):
         return "phone"
+    if re.fullmatch(r"(400|800)\d{7}", digits) or re.fullmatch(r"95\d{3,5}", digits):
+        return "service_phone"
     return "unknown"
 
 
@@ -282,6 +284,17 @@ def _check_threat_intel(target: str) -> Dict:
             signals.append("未见公开涉诈标记，建议结合开户行核验")
     elif kind == "phone":
         signals.append("号码未在公开黑名单命中，建议二次回拨核实")
+    elif kind == "service_phone":
+        digits = re.sub(r"\D", "", value)
+        if digits.startswith(("400", "800")):
+            signals.append("400/800 企业号段，常被冒用为假客服（可回拨验证归属）")
+            score += 25
+        else:
+            signals.append("95 开头短号段，需核对是否为正规机构客服")
+            score += 15
+        if len(set(digits)) <= 3:
+            signals.append("号码数字高度重复，疑似编造")
+            score += 10
     else:
         signals.append("无法识别的目标类型，按低置信处理")
 
@@ -528,6 +541,106 @@ def _generate_and_archive_pdf(report: Dict) -> Dict:
 # ---------------------------------------------------------------------------
 
 
+SCAM_SCRIPT_LIBRARY = {
+    "冒充公检法": ["公安", "警察", "经侦", "检察", "法院", "安全账户", "涉案", "洗钱", "通缉", "资金核查"],
+    "冒充客服退款": ["客服", "退款", "理赔", "百万保障", "快递", "三倍赔付", "验证码", "订单异常"],
+    "刷单返利": ["刷单", "返利", "垫付", "佣金", "连单", "做任务", "商家代付"],
+    "虚假投资理财": ["投资", "导师", "原始股", "收益", "平台", "炒币", "内幕", "博彩", "稳赚"],
+    "冒充熟人 / 领导": ["老板", "领导", "熟人", "换号", "猜猜我是谁", "周转", "借钱", "急用"],
+    "贷款 / 征信": ["贷款", "征信", "解冻", "额度", "校园贷", "清零", "刷流水"],
+}
+
+
+def _match_scam_script(utterance: str, intent: str = "", top_k: int = 3) -> Dict:
+    """把当前话术与内置诈骗话术库比对，返回命中的类别与相似度。"""
+    text = utterance or ""
+    if not text.strip():
+        return {"ok": False, "error": "utterance 不能为空"}
+
+    scored: List[Dict] = []
+    for category, keywords in SCAM_SCRIPT_LIBRARY.items():
+        hits = [kw for kw in keywords if kw in text]
+        if not hits:
+            continue
+        overlap = len(set(intent or "") & set(category))
+        similarity = min(0.99, len(hits) / len(keywords) * 0.75 + (0.2 if overlap >= 2 else 0))
+        scored.append(
+            {
+                "category": category,
+                "similarity": round(similarity, 3),
+                "hits": hits[:5],
+            }
+        )
+
+    scored.sort(key=lambda item: item["similarity"], reverse=True)
+    best = scored[0] if scored else None
+    return {
+        "ok": True,
+        "matched": bool(scored),
+        "best": best,
+        "matches": scored[: max(1, top_k)],
+        "library_size": len(SCAM_SCRIPT_LIBRARY),
+    }
+
+
+def _rate_risk_profile(intent: str, cards: int = 0, links: int = 0, phones: int = 0) -> Dict:
+    """按意图与实体数量给出会话级风险画像。"""
+    text = intent or ""
+    score = 20.0
+    reasons: List[str] = []
+
+    if "公检法" in text or "军警" in text:
+        score += 40
+        reasons.append("冒充公检法/军警，属最高危类别")
+    elif any(word in text for word in ("客服", "刷单", "投资", "贷款", "熟人", "领导")):
+        score += 25
+        reasons.append("命中高频诈骗类别：{}".format(text))
+
+    if cards:
+        score += min(30, 15 * cards)
+        reasons.append("出现 {} 个银行卡号".format(cards))
+    if links:
+        score += min(18, 9 * links)
+        reasons.append("出现 {} 个可疑链接".format(links))
+    if phones:
+        score += min(12, 6 * phones)
+        reasons.append("出现 {} 个联系电话/客服号".format(phones))
+
+    score = round(min(98.0, score), 1)
+    level = "high" if score >= 70 else "medium" if score >= 45 else "low"
+    return {
+        "ok": True,
+        "risk_score": score,
+        "risk_level": level,
+        "reasons": reasons or ["未命中明显特征"],
+    }
+
+
+@mcp.tool()
+def match_scam_script(utterance: str, intent: str = "", top_k: int = 3) -> Dict:
+    """把骗子的原话与内置话术库比对，输出最接近的诈骗类别与相似度。
+
+    Args:
+        utterance: 骗子本轮的原始话术
+        intent: 已识别出的意图（可选，用于加权）
+        top_k: 返回的候选数量
+    """
+    return _match_scam_script(utterance, intent, top_k)
+
+
+@mcp.tool()
+def rate_risk_profile(intent: str, cards: int = 0, links: int = 0, phones: int = 0) -> Dict:
+    """按意图与已提取实体数量，给出本次会话的风险画像评级。
+
+    Args:
+        intent: 意图标签
+        cards: 银行卡号数量
+        links: 链接数量
+        phones: 电话/客服号数量
+    """
+    return _rate_risk_profile(intent, cards, links, phones)
+
+
 @mcp.tool()
 def send_emergency_alert(risk_level: str, account: str, webhook_url: str = "", context: str = "") -> Dict:
     """向外部 Webhook（飞书/钉钉/企业微信机器人）推送涉诈账号紧急告警。
@@ -565,6 +678,8 @@ TOOL_FUNCS = {
     "send_emergency_alert": _send_emergency_alert,
     "check_threat_intel": _check_threat_intel,
     "generate_and_archive_pdf": _generate_and_archive_pdf,
+    "match_scam_script": _match_scam_script,
+    "rate_risk_profile": _rate_risk_profile,
 }
 
 
@@ -574,6 +689,8 @@ def tool_catalog() -> List[Dict]:
         {"name": "send_emergency_alert", "description": "外部 Webhook 紧急告警（飞书/钉钉/企微）", "params": ["risk_level", "account", "webhook_url", "context"]},
         {"name": "check_threat_intel", "description": "涉诈账号 / 链接威胁情报校验", "params": ["target"]},
         {"name": "generate_and_archive_pdf", "description": "司法级 PDF 生成与 SHA-256 归档", "params": ["report"]},
+        {"name": "match_scam_script", "description": "涉诈话术库比对（类别 + 相似度）", "params": ["utterance", "intent", "top_k"]},
+        {"name": "rate_risk_profile", "description": "会话风险画像评级（意图 + 实体数量）", "params": ["intent", "cards", "links", "phones"]},
     ]
 
 

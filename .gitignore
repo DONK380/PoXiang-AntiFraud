@@ -82,3 +82,8 @@ node_modules/
 
 # ---- 本地 SQLite（运行时生成）----
 data/poxiang.db
+
+# ---- 内置对照样本库（8 个，随仓库分发）----
+!data/samples/
+!data/samples/*.mp4
+!data/samples/manifest.json

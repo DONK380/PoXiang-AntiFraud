@@ -152,6 +152,61 @@ const effectiveRisk = computed(() => {
   return base;
 });
 
+const challengeLevel = computed(() => {
+  if (challenge.verdict === "refuse") return "极高风险";
+  if (challenge.verdict === "artifact") return "确认换脸";
+  if (challenge.verdict === "pass") return "动作通过";
+  return "";
+});
+
+const challengeAdvice = computed(() => {
+  if (challenge.verdict === "refuse") {
+    return "先挂断。用你原本就知道的号码回拨核实，不要用对方提供的任何联系方式继续沟通。";
+  }
+  if (challenge.verdict === "artifact") {
+    return "立即挂断并录屏保存。不要转账，把视频、对方账号和聊天记录一起提交给平台或警方。";
+  }
+  if (challenge.verdict === "pass") {
+    return "动作通过只说明这一环节没露破绽。转账前仍需换渠道核实：回拨、当面，或问只有本人知道的事。";
+  }
+  return "";
+});
+
+async function sealChallenge() {
+  if (!challenge.verdict) return;
+  if (result.value) {
+    await sealToEvidence();
+    return;
+  }
+  sealing.value = true;
+  try {
+    const actions = CHALLENGE_ACTIONS.filter((a) => challenge.checked.includes(a.id)).map((a) => a.title);
+    const body = {
+      kind: "人工复核意见",
+      content: [
+        `主动物理破防：${challengeLevel.value}（${challengeVerdictText.value}）`,
+        actions.length ? `已要求动作：${actions.join("、")}` : "未记录动作",
+        challenge.phrase ? `使用口令：${challenge.phrase}` : "未生成口令",
+        `建议风险 ${effectiveRisk.value}`
+      ].join("；"),
+      operator: "analyst-01"
+    };
+    const res = await fetch("/api/v1/evidence/add", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body)
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+    toast.value = `破防结果已固化为第 ${data.item.index} 块证据`;
+    setTimeout(() => (toast.value = ""), 2600);
+  } catch (err) {
+    error.value = `固化失败：${err.message}`;
+  } finally {
+    sealing.value = false;
+  }
+}
+
 
 const canRun = computed(() => !!file.value && !loading.value);
 
@@ -174,6 +229,35 @@ function pick(event) {
   file.value = f;
   fileName.value = f.name;
   error.value = "";
+}
+
+const samples = ref([]);
+const activeSample = ref("");
+
+async function loadSamples() {
+  try {
+    const res = await fetch("/api/v1/samples", { cache: "no-store" });
+    const data = await res.json();
+    samples.value = data.items || [];
+  } catch (err) {
+    samples.value = [];
+  }
+}
+
+async function runSample(item) {
+  if (loading.value) return;
+  error.value = "";
+  activeSample.value = item.id;
+  try {
+    const res = await fetch(item.url || `/samples/${item.file}`, { cache: "no-store" });
+    if (!res.ok) throw new Error("样本读取失败，请检查服务端是否内置了该样本");
+    const blob = await res.blob();
+    file.value = new File([blob], item.file, { type: "video/mp4" });
+    fileName.value = `${item.file}（内置样本 · ${item.name}）`;
+    await detect();
+  } catch (err) {
+    error.value = err.message || String(err);
+  }
 }
 
 async function runDemo() {
@@ -411,6 +495,7 @@ const reportSections = computed(() => {
 });
 
 onMounted(() => {
+  loadSamples();
   loadHistory();
 });
 
@@ -457,9 +542,37 @@ onUnmounted(() => {
         <button class="btn primary" :disabled="!canRun" @click="detect">
           {{ loading ? "分析中…" : "开始鉴伪" }}
         </button>
-        <button class="btn" :disabled="loading" @click="runDemo">一键加载演示样本</button>
         <button class="btn ghost" :disabled="!result" @click="resetAll">清空结果</button>
       </div>
+
+      <div class="divider"></div>
+
+      <div style="display: flex; justify-content: space-between; align-items: baseline; gap: 8px">
+        <h3 style="margin: 0">内置对照样本库</h3>
+        <span class="dim" style="font-size: 11.5px">{{ samples.length }} 个 · 点击即自动鉴伪</span>
+      </div>
+      <p class="dim" style="font-size: 12px; margin: 6px 0 10px">
+        2 个正常、6 个异常。同一套算法各跑一遍，能直接看出「真人」和「换脸 / 异常」的分差。
+      </p>
+
+      <div class="sample-grid">
+        <button
+          v-for="s in samples"
+          :key="s.id"
+          class="sample-card"
+          :class="[s.kind, { active: activeSample === s.id, busy: loading && activeSample === s.id }]"
+          :disabled="loading"
+          :title="s.desc"
+          @click="runSample(s)"
+        >
+          <span class="s-badge">{{ s.kind === "normal" ? "正常" : "异常" }}</span>
+          <span class="s-name">{{ s.name }}</span>
+          <span class="s-meta">{{ s.expected }} · {{ s.size_mb }} MB</span>
+        </button>
+      </div>
+      <p v-if="!samples.length" class="dim" style="font-size: 12px">
+        样本库未加载（服务端缺少 data/samples），可手动上传视频。
+      </p>
 
       <p v-if="fileName" class="mono" style="margin-top: 12px">已选：{{ fileName }}</p>
       <p v-if="stage" class="notice" style="margin-top: 12px">{{ stage }}</p>
@@ -471,6 +584,8 @@ onUnmounted(() => {
       <table class="mini">
         <tr><th>综合风险</th><td>&lt; 30 低风险 · 30–60 中风险 · ≥ 60 高风险</td></tr>
         <tr><th>权重</th><td>物理破防 70% + 信号质量缺口 30%</td></tr>
+        <tr><th>强证据</th><td>关键点跳变 ≥8 次 / 人脸丢失 ≥20% / 遮挡 ≥1.5 秒 会直接抬升风险</td></tr>
+        <tr><th>无生理信号</th><td>画面几乎无变化时判高风险（静态图 / 冻结帧）</td></tr>
         <tr><th>心率区间</th><td>0.7–3.5 Hz（42–210 BPM）</td></tr>
       </table>
     </div>
@@ -655,59 +770,99 @@ onUnmounted(() => {
   </div>
 
   <div class="panel">
-    <h2>主动物理破防挑战流程（反 AI 换脸实战指引）</h2>
+    <h2>主动物理破防挑战 · 三步走</h2>
     <p class="muted" style="margin-top: 6px">
-      视频里看到的不一定是真的。让对方现场完成下列随机动作，实时观察是否穿模、掉帧或五官扭曲；
-      勾选已执行的动作，并记录对方表现，结论会同步到上方风险提示与举证内容。
+      视频里看到的不一定是真的。让对方现场做几个动作，穿模、掉帧、五官扭曲很难同时藏住。
+      不需要任何设备，普通视频通话就能做。
     </p>
 
-    <div class="grid four" style="margin-top: 14px">
-      <div
-        v-for="action in CHALLENGE_ACTIONS"
-        :key="action.id"
-        class="challenge-card"
-        :class="{ on: challenge.checked.includes(action.id) }"
-        @click="toggleChallenge(action.id)"
-      >
-        <div class="chk">{{ challenge.checked.includes(action.id) ? "✓" : "" }}</div>
-        <h3>{{ action.title }}</h3>
-        <p>{{ action.desc }}</p>
+    <section class="step" :class="{ done: !!challenge.phrase }">
+      <header class="step-head">
+        <span class="step-no">1</span>
+        <div>
+          <h3>发起测试：把口令发给对方</h3>
+          <p>随机生成一条，复制后念给对方或直接发过去。口令里同时包含 2–3 个动作，换脸很难全部跟上。</p>
+        </div>
+      </header>
+      <div class="phrase-row">
+        <button class="btn" @click="randomPhrase">🎲 随机生成破防口令</button>
+        <input :value="challenge.phrase" readonly placeholder="生成后会显示在这里，并自动复制到剪贴板" />
       </div>
-    </div>
+    </section>
 
-    <div class="phrase-row">
-      <button class="btn" @click="randomPhrase">🎲 随机生成破防口令</button>
-      <input :value="challenge.phrase" readonly placeholder="点击生成一条随机口令，已自动复制到剪贴板" />
-    </div>
+    <section class="step" :class="{ done: challenge.checked.length > 0 }">
+      <header class="step-head">
+        <span class="step-no">2</span>
+        <div>
+          <h3>勾选你要求对方做的动作</h3>
+          <p>让对方挑两三个做，做了哪些就勾哪些。下面写的是每个动作要看什么。</p>
+        </div>
+      </header>
+      <div class="grid four">
+        <div
+          v-for="action in CHALLENGE_ACTIONS"
+          :key="action.id"
+          class="challenge-card"
+          :class="{ on: challenge.checked.includes(action.id) }"
+          @click="toggleChallenge(action.id)"
+        >
+          <div class="chk">{{ challenge.checked.includes(action.id) ? "✓" : "" }}</div>
+          <h3>{{ action.title }}</h3>
+          <p>{{ action.desc }}</p>
+        </div>
+      </div>
+    </section>
 
-    <label class="field" style="margin-top: 14px">对方表现</label>
-    <div class="verdict-opts">
-      <button
-        class="opt"
-        :class="{ active: challenge.verdict === 'refuse', red: challenge.verdict === 'refuse' }"
-        @click="challenge.verdict = 'refuse'"
-      >
-        对方拒绝配合
-      </button>
-      <button
-        class="opt"
-        :class="{ active: challenge.verdict === 'artifact', red: challenge.verdict === 'artifact' }"
-        @click="challenge.verdict = 'artifact'"
-      >
-        出现穿模伪影
-      </button>
-      <button
-        class="opt"
-        :class="{ active: challenge.verdict === 'pass', green: challenge.verdict === 'pass' }"
-        @click="challenge.verdict = 'pass'"
-      >
-        动作自然通过
+    <section class="step" :class="{ done: !!challenge.verdict }">
+      <header class="step-head">
+        <span class="step-no">3</span>
+        <div>
+          <h3>记录对方现场表现</h3>
+          <p>按你实际看到的情况选一张卡。选完下方会立刻给出判定与下一步建议。</p>
+        </div>
+      </header>
+      <div class="verdict-cards">
+        <button
+          class="v-card"
+          :class="{ active: challenge.verdict === 'refuse' }"
+          @click="challenge.verdict = 'refuse'"
+        >
+          <span class="v-title">对方拒绝配合</span>
+          <span class="v-desc">借口信号差、挂断、转移话题，或始终不肯做动作</span>
+          <span class="v-result bad">判定：极高风险，疑似 AI 换脸心虚</span>
+        </button>
+        <button
+          class="v-card"
+          :class="{ active: challenge.verdict === 'artifact' }"
+          @click="challenge.verdict = 'artifact'"
+        >
+          <span class="v-title">出现穿模伪影</span>
+          <span class="v-desc">边缘模糊、五官扭曲、画面突然掉帧或闪现另一张脸</span>
+          <span class="v-result bad">判定：确认 AI 换脸，立即挂断</span>
+        </button>
+        <button
+          class="v-card"
+          :class="{ active: challenge.verdict === 'pass' }"
+          @click="challenge.verdict = 'pass'"
+        >
+          <span class="v-title">动作自然通过</span>
+          <span class="v-desc">捏鼻、遮脸、侧头都连贯，没有明显破绽</span>
+          <span class="v-result ok">判定：物理动作通过，仍需核实转账</span>
+        </button>
+      </div>
+    </section>
+
+    <div v-if="challenge.verdict" class="verdict-result" :class="challenge.verdict">
+      <div class="vr-head">
+        <span class="vr-level">{{ challengeLevel }}</span>
+        <span class="vr-risk mono">建议风险 {{ effectiveRisk }}</span>
+      </div>
+      <p class="vr-main">{{ challengeVerdictText }}</p>
+      <p class="vr-advice">{{ challengeAdvice }}</p>
+      <button class="btn primary" :disabled="sealing" @click="sealChallenge">
+        {{ sealing ? "固化中…" : "🧾 一键将本次破防结果固化到司法举证" }}
       </button>
     </div>
-
-    <p v-if="challengeVerdictText" class="notice" :class="{ error: challenge.verdict !== 'pass' }" style="margin-top: 12px">
-      {{ challengeVerdictText }} · 当前建议风险 {{ effectiveRisk }}（已联动举证内容）
-    </p>
   </div>
 
   <div class="panel">
@@ -1046,6 +1201,252 @@ onUnmounted(() => {
   margin: 6px 0 0;
   font-size: 12.5px;
   color: var(--cyan);
+}
+
+
+/* ---------------- 内置样本库 ---------------- */
+.sample-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.sample-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 10px 11px 9px;
+  text-align: left;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: #0a1322;
+  color: var(--text);
+  cursor: pointer;
+  transition: 0.16s ease;
+}
+
+.sample-card:hover:not(:disabled) {
+  border-color: var(--cyan);
+}
+
+.sample-card.active {
+  border-color: rgba(34, 211, 238, 0.6);
+  background: rgba(34, 211, 238, 0.09);
+}
+
+.sample-card.busy {
+  opacity: 0.7;
+}
+
+.sample-card:disabled {
+  cursor: not-allowed;
+}
+
+.sample-card.anomaly {
+  border-left: 2px solid rgba(248, 113, 113, 0.55);
+}
+
+.sample-card.normal {
+  border-left: 2px solid rgba(52, 211, 153, 0.55);
+}
+
+.s-badge {
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  align-self: flex-start;
+  background: #101d30;
+  color: var(--muted);
+}
+
+.sample-card.normal .s-badge {
+  color: #a7f3d0;
+  background: rgba(52, 211, 153, 0.14);
+}
+
+.sample-card.anomaly .s-badge {
+  color: #fecaca;
+  background: rgba(248, 113, 113, 0.14);
+}
+
+.s-name {
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.s-meta {
+  font-size: 11px;
+  color: var(--dim);
+}
+
+/* ---------------- 三步破防 ---------------- */
+.step {
+  margin-top: 18px;
+  padding-top: 16px;
+  border-top: 1px dashed #1d2b45;
+}
+
+.step-head {
+  display: flex;
+  gap: 12px;
+  align-items: flex-start;
+}
+
+.step-no {
+  flex: none;
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  font-size: 12px;
+  font-family: var(--mono);
+  color: var(--dim);
+  border: 1px solid var(--border-strong);
+  background: #0a1322;
+}
+
+.step.done .step-no {
+  color: #06121f;
+  border-color: var(--cyan);
+  background: var(--cyan);
+}
+
+.step-head h3 {
+  margin: 0 0 4px;
+  font-size: 14px;
+}
+
+.step-head p {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.65;
+  color: var(--muted);
+}
+
+.step .grid,
+.step .phrase-row,
+.step .verdict-cards {
+  margin-left: 36px;
+}
+
+.verdict-cards {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  margin-top: 12px;
+}
+
+.v-card {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 12px;
+  text-align: left;
+  border: 1px solid var(--border);
+  border-radius: 11px;
+  background: #0a1322;
+  cursor: pointer;
+  transition: 0.16s ease;
+}
+
+.v-card:hover {
+  border-color: var(--border-strong);
+}
+
+.v-card.active {
+  border-color: rgba(34, 211, 238, 0.55);
+  background: rgba(34, 211, 238, 0.08);
+}
+
+.v-title {
+  font-size: 13px;
+  color: var(--text);
+}
+
+.v-desc {
+  font-size: 11.5px;
+  line-height: 1.6;
+  color: var(--dim);
+}
+
+.v-result {
+  margin-top: 2px;
+  font-size: 11.5px;
+  line-height: 1.55;
+}
+
+.v-result.bad {
+  color: #fca5a5;
+}
+
+.v-result.ok {
+  color: #a7f3d0;
+}
+
+.verdict-result {
+  margin: 16px 0 0 36px;
+  padding: 14px 16px;
+  border-radius: 12px;
+  border: 1px solid var(--border-strong);
+  background: #0a1322;
+}
+
+.verdict-result.refuse,
+.verdict-result.artifact {
+  border-color: rgba(248, 113, 113, 0.5);
+  background: rgba(248, 113, 113, 0.07);
+}
+
+.verdict-result.pass {
+  border-color: rgba(52, 211, 153, 0.45);
+  background: rgba(52, 211, 153, 0.06);
+}
+
+.vr-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 10px;
+}
+
+.vr-level {
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.verdict-result.refuse .vr-level,
+.verdict-result.artifact .vr-level {
+  color: #fca5a5;
+}
+
+.verdict-result.pass .vr-level {
+  color: #a7f3d0;
+}
+
+.vr-risk {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.vr-main {
+  margin: 6px 0 0;
+  font-size: 13px;
+}
+
+.vr-advice {
+  margin: 6px 0 12px;
+  font-size: 12.5px;
+  line-height: 1.7;
+  color: var(--muted);
+}
+
+@media (max-width: 900px) {
+  .sample-grid,
+  .verdict-cards {
+    grid-template-columns: 1fr;
+  }
 }
 
 </style>

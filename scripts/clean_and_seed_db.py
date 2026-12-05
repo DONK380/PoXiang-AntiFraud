@@ -194,11 +194,12 @@ def run(force: bool = False) -> Dict[str, Any]:
             db.flush()
 
         existing = {row[0] for row in db.query(AntifraudKB.content_hash).all()}
-        stats["skipped_existing"] = len(existing)
 
         inserted = 0
+        skipped = 0
         for entry in entries:
             if entry["content_hash"] in existing:
+                skipped += 1
                 continue
             db.add(AntifraudKB(**entry))
             existing.add(entry["content_hash"])
@@ -206,6 +207,7 @@ def run(force: bool = False) -> Dict[str, Any]:
         db.commit()
 
         stats["inserted"] = inserted
+        stats["skipped_existing"] = skipped
         stats["total_in_db"] = db.query(AntifraudKB).count()
 
     # 无论是否本次入库，都清理历史上「未识别 / 未分类」的脏行

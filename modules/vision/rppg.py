@@ -66,6 +66,7 @@ class RppgResult:
     truncated: bool = False
     source_duration: float = 0.0
     warnings: list = field(default_factory=list)
+    static_scene: bool = False  # 画面几乎无变化（静态图 / 冻结帧）
     timings: dict = field(default_factory=dict)  # 分阶段耗时（秒）：decode / roi / signal
 
     def to_summary(self) -> dict:
@@ -373,6 +374,19 @@ def analyze_video(
     roi_label = _ROI_LABELS.get(best["name"], best["name"])
     quality = 0.55 * face_ratio + 0.45 * float(np.clip((snr_db + 5.0) / 30.0, 0.0, 1.0))
     warnings = []
+
+    # 静态图 / 冻结帧：编码噪声会让信号"看起来有波动"，但相对幅度远低于真人血流
+    best_series = np.asarray(roi_frames[best["name"]], dtype=np.float64)
+    valid_series = best_series[~np.isnan(best_series)]
+    rel_std = (
+        float(np.std(valid_series) / max(1.0, abs(float(np.mean(valid_series))))) if valid_series.size else 0.0
+    )
+    static_scene = rel_std < 0.0035
+    if static_scene:
+        quality = min(quality, 0.08)
+        warnings.append(
+            "画面几乎无变化（相对波动 {:.4f}），疑似静态图或冻结帧，未取得有效脉搏".format(rel_std)
+        )
     if face_ratio < 0.75:
         warnings.append("人脸出现比例偏低（{:.0%}），结果置信度受影响".format(face_ratio))
     if snr_db < 3.0:
@@ -405,6 +419,7 @@ def analyze_video(
         truncated=bool(duration and duration > max_seconds + 0.1),
         source_duration=float(duration or 0.0),
         warnings=warnings,
+        static_scene=static_scene,
         timings={
             "decode_s": round(decode_s, 4),
             "roi_s": round(roi_s, 4),

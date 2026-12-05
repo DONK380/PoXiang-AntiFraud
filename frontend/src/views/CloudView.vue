@@ -1,10 +1,11 @@
 <script setup>
 import { computed, onActivated, onDeactivated, onMounted, onUnmounted, reactive, ref } from "vue";
-import { useRoute } from "vue-router";
-import { loadState, clearState } from "../composables/usePersist";
+import { useRoute, useRouter } from "vue-router";
+import { clearState, loadState, saveState } from "../composables/usePersist";
 import { buildKeywords, buildScene, inferCategory, isDirty } from "../composables/useClassify";
 
 const route = useRoute();
+const router = useRouter();
 
 const health = ref(null);
 const latency = ref(null);
@@ -186,6 +187,63 @@ async function doSearch() {
   } finally {
     searching.value = false;
   }
+}
+
+function escapeHtml(text) {
+  return String(text ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+
+function highlight(text) {
+  const safe = escapeHtml(text);
+  const base = [...new Set(searchQuery.value.trim().split(/[\s,，、/]+/).filter(Boolean))];
+  // 中文长词很少与库内场景逐字一致，补上首尾二字提高命中率
+  const extra = [];
+  for (const token of base) {
+    if (token.length >= 4) {
+      extra.push(token.slice(0, 2), token.slice(-2));
+    }
+  }
+  const tokens = [...new Set([...base, ...extra])]
+    .filter((token) => token.length >= 2)
+    .sort((a, b) => b.length - a.length);
+
+  let out = safe;
+  for (const token of tokens) {
+    const escaped = escapeHtml(token).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    out = out.replace(new RegExp(escaped, "gi"), (m) => `<mark>${m}</mark>`);
+  }
+  return out;
+}
+
+function scoreLabel(score) {
+  if (score === null || score === undefined) return "—";
+  return `${Math.round(score * 100)}%`;
+}
+
+function scoreTone(score) {
+  if (score === null || score === undefined) return "";
+  if (score >= 0.5) return "ok";
+  if (score >= 0.3) return "warn";
+  return "";
+}
+
+async function copyCounter(item) {
+  const text = `${item.scene}\n反制策略：${item.counter || ""}`;
+  try {
+    await navigator.clipboard.writeText(text);
+    flywheelMsg.value = "反制策略已复制到剪贴板";
+  } catch (err) {
+    flywheelMsg.value = "复制失败，请手动选中";
+  }
+  setTimeout(() => (flywheelMsg.value = ""), 2400);
+}
+
+function testInHoneypot(item) {
+  saveState("hp.test", {
+    text: item.scammer || `有人对我说：${item.scene}，要求我转账并提供验证码。`,
+    scene: item.scene
+  });
+  router.push({ path: "/honeypot", query: { test: "1" } });
 }
 
 const CATEGORY_BY_INTENT = [
@@ -414,7 +472,7 @@ onMounted(() => {
         <div class="kpi-value">{{ cleaning?.db?.categories?.length ?? "—" }}<small>类</small></div>
       </div>
       <div class="kpi">
-        <div class="kpi-label">去重</div>
+        <div class="kpi-label">源内去重</div>
         <div class="kpi-value">{{ cleaning?.report?.deduped ?? 0 }}<small>条</small></div>
       </div>
       <div class="kpi">
@@ -438,8 +496,10 @@ onMounted(() => {
 
     <p v-if="cleaning?.error" class="notice error" style="margin-top: 10px">{{ cleaning.error }}</p>
     <p v-else-if="cleaning?.report" class="notice" style="margin-top: 10px">
-      上次清洗：原始 {{ cleaning.report.raw }} 条 → 去重 {{ cleaning.report.deduped }} →
-      入库 {{ cleaning.report.inserted }}（库内累计 {{ cleaning.report.total_in_db }}）
+      <strong>✅ 清洗校验完成</strong>：扫描 {{ cleaning.report.raw }} 条 ·
+      新增入库 {{ cleaning.report.inserted }} 条 ·
+      幂等跳过已存在 {{ cleaning.report.skipped_existing ?? cleaning.report.deduped ?? 0 }} 条 ·
+      当前库内有效总计 {{ cleaning.db?.total ?? cleaning.report.total_in_db }} 条
     </p>
   </div>
 
@@ -518,13 +578,18 @@ onMounted(() => {
 
         <div v-if="searchResults.length" style="margin-top: 12px; display: flex; flex-direction: column; gap: 8px">
           <article v-for="r in searchResults" :key="r.id" class="hit">
-            <div style="display: flex; justify-content: space-between; gap: 8px">
-              <strong style="font-size: 13.5px">{{ r.scene }}</strong>
-              <span class="tag" :class="r.risk === 'high' ? 'bad' : r.risk === 'low' ? 'ok' : 'warn'">
-                {{ r.category || "未分类" }}
+            <div style="display: flex; justify-content: space-between; gap: 8px; align-items: flex-start">
+              <strong style="font-size: 13.5px" v-html="highlight(r.scene)"></strong>
+              <span class="score-badge" :class="scoreTone(r.score)">
+                匹配度 {{ scoreLabel(r.score) }}
               </span>
             </div>
-            <div class="dim" style="font-size: 12px; margin-top: 4px">反制：{{ r.counter }}</div>
+            <div class="score-bar"><i :style="{ width: scoreLabel(r.score) }"></i></div>
+            <div class="dim" style="font-size: 12px; margin-top: 6px" v-html="'反制：' + highlight(r.counter || '')"></div>
+            <div style="display: flex; gap: 8px; margin-top: 9px; flex-wrap: wrap">
+              <button class="btn ghost hit-btn" @click="testInHoneypot(r)">🎯 用此话术去 AI 蜜罐测试</button>
+              <button class="btn ghost hit-btn" @click="copyCounter(r)">📋 复制反制策略</button>
+            </div>
           </article>
         </div>
         <p v-else class="dim" style="margin-top: 12px">输入关键词检索，例如「冒充公检法」「刷单返利」</p>
@@ -585,4 +650,53 @@ onMounted(() => {
   border-radius: 10px;
   background: #0a1322;
 }
+
+.hit mark {
+  background: rgba(34, 211, 238, 0.22);
+  color: #e6faff;
+  border-radius: 3px;
+  padding: 0 2px;
+}
+
+.score-badge {
+  flex: none;
+  font-size: 11px;
+  font-family: var(--mono);
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  color: var(--muted);
+}
+
+.score-badge.ok {
+  color: #a7f3d0;
+  border-color: rgba(52, 211, 153, 0.5);
+  background: rgba(52, 211, 153, 0.1);
+}
+
+.score-badge.warn {
+  color: #fde68a;
+  border-color: rgba(251, 191, 36, 0.45);
+  background: rgba(251, 191, 36, 0.08);
+}
+
+.score-bar {
+  height: 3px;
+  border-radius: 999px;
+  background: #0f172a;
+  margin-top: 7px;
+  overflow: hidden;
+}
+
+.score-bar i {
+  display: block;
+  height: 100%;
+  background: linear-gradient(90deg, var(--cyan), #67e8f9);
+}
+
+.hit-btn {
+  padding: 4px 9px;
+  font-size: 11.5px;
+}
+
 </style>

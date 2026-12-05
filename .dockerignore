@@ -35,6 +35,9 @@ evidence/
 *.mp4
 !assets/demo/
 !assets/demo/*.mp4
+!data/samples/
+!data/samples/*.mp4
+!data/samples/manifest.json
 *.avi
 *.mov
 *.mkv

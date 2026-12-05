@@ -2,6 +2,7 @@
 import { computed, onActivated, onMounted, ref } from "vue";
 import { useRoute } from "vue-router";
 import ReportModal from "../components/ReportModal.vue";
+import { loadState } from "../composables/usePersist";
 
 const route = useRoute();
 
@@ -30,6 +31,63 @@ async function load() {
   } catch (err) {
     error.value = `读取失败：${err.message}`;
   }
+}
+
+function livenessDraft() {
+  const r = loadState("liveness.result", null);
+  if (!r) return "";
+  const live = r.liveness || {};
+  const physical = r.physical || {};
+  const parts = [
+    `鉴伪检材：${r.request_id || "未记录"}`,
+    `综合风险 ${r.risk_score}（${r.verdict}）`,
+    `心率 ${live.bpm ?? "—"} BPM / SNR ${live.snr_db ?? "—"} dB / 信号质量 ${live.quality ?? "—"}`,
+    `物理破防：${physical.verdict || "未取得结果"}`
+  ];
+  if (r.verdict && physical.events) parts.push(`破防事件 ${physical.events.length} 条`);
+  return parts.join("；");
+}
+
+function honeypotDraft() {
+  const h = loadState("honeypot", null);
+  if (!h || !(h.messages || []).length) return "";
+  const res = h.result || {};
+  const ent = res.entities || {};
+  const cards = (ent.cards || []).join("、") || "无";
+  const links = (ent.links || []).join("、") || "无";
+  const phones = [...(ent.phones || []), ...(ent.service_phones || [])].join("、") || "无";
+  return [
+    `蜜罐会话 ${h.sessionId || "未记录"}，${(h.messages || []).length} 条消息`,
+    `识别意图：${res.intent || "—"}（置信度 ${((res.confidence || 0) * 100).toFixed(0)}%）`,
+    `涉诈卡号：${cards}；链接：${links}；电话：${phones}`,
+    `MCP 调用 ${(res.mcp_calls || []).length} 次`
+  ].join("；");
+}
+
+function autoDraft() {
+  return [livenessDraft(), honeypotDraft()].filter(Boolean).join("\n");
+}
+
+function fillFromLiveness() {
+  const text = livenessDraft();
+  if (!text) {
+    toast.value = "还没有鉴伪记录，先去「活体鉴伪」跑一次";
+    return;
+  }
+  kind.value = "鉴伪结论";
+  content.value = text;
+  toast.value = "已带入最近一次鉴伪结论，可直接点「固化上链」";
+}
+
+function fillFromHoneypot() {
+  const text = honeypotDraft();
+  if (!text) {
+    toast.value = "还没有蜜罐会话，先去「AI 蜜罐」演练一轮";
+    return;
+  }
+  kind.value = "蜜罐对话摘要";
+  content.value = text;
+  toast.value = "已带入最近一次蜜罐取证，可直接点「固化上链」";
 }
 
 async function seal() {
@@ -111,6 +169,13 @@ onMounted(async () => {
   await load();
   if (route.query.sealed) {
     toast.value = `从鉴伪页转入：第 ${route.query.sealed} 块已固化`;
+  } else if (!content.value.trim()) {
+    const draft = autoDraft();
+    if (draft) {
+      content.value = draft;
+      kind.value = livenessDraft() ? "鉴伪结论" : "蜜罐对话摘要";
+      toast.value = "已自动带入最近一次的鉴伪与蜜罐摘要，可直接固化";
+    }
   }
 });
 
@@ -130,6 +195,12 @@ onActivated(load);
   <div class="grid two">
     <div class="panel">
       <h2>固化新证据</h2>
+
+      <div class="quick-fill">
+        <span class="qf-label">一键带入：</span>
+        <button class="btn ghost qf-btn" @click="fillFromLiveness">📥 最近一次活体鉴伪结论</button>
+        <button class="btn ghost qf-btn" @click="fillFromHoneypot">📥 最近一次 AI 蜜罐取证</button>
+      </div>
 
       <label class="field">证据类型</label>
       <select v-model="kind">
