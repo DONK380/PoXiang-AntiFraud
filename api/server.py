@@ -20,7 +20,9 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import os
+import sys
 import tempfile
 import time
 import uuid
@@ -50,6 +52,12 @@ STARTED_AT = time.time()
 
 # Vue 构建产物（多阶段镜像中由 node 阶段产出）；不存在时退化为纯 API 服务
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
+# 保证 scripts 包可被导入（容器内 PYTHONPATH=/app，本地 uvicorn 也能工作）
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+logger = logging.getLogger("poxiang.api")
+
 FRONTEND_DIST = PROJECT_ROOT / "frontend" / "dist"
 # 演示样本优先取仓库内置 assets/demo（随镜像分发），退化到本地 test_samples
 _BUILTIN_SAMPLES = PROJECT_ROOT / "assets" / "demo"
@@ -62,16 +70,30 @@ MAX_UPLOAD_BYTES = 500 * 1024 * 1024  # 与 Streamlit 侧 maxUploadSize 保持�
 CLEANING_STATE: Dict[str, Any] = {"report": None, "ran_at": None, "error": None}
 
 
+def _seed_runner():
+    """惰性导入清洗脚本；镜像缺文件时返回可读错误，而不是把堆栈抛给调用方。"""
+    try:
+        from scripts.clean_and_seed_db import run as seed_run
+
+        return seed_run
+    except Exception as exc:
+        logger.exception("导入 scripts.clean_and_seed_db 失败: %s", exc)
+        raise HTTPException(
+            status_code=500, detail="清洗脚本不可用（scripts/ 未打进镜像）：{}".format(exc)
+        ) from exc
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """启动时建表并把反诈语料清洗入库；失败不阻断服务（降级为纯内存检索）。"""
     try:
         init_db()
-        from scripts.clean_and_seed_db import run as seed_run
+        seed_run = _seed_runner()
 
         stats = await run_in_threadpool(seed_run)
         CLEANING_STATE.update({"report": stats, "ran_at": time.time(), "error": None})
     except Exception as exc:  # 数据库不可用不能导致容器起不来
+        logger.exception("启动期数据清洗失败: %s", exc)
         CLEANING_STATE.update(
             {"error": "{}: {}".format(type(exc).__name__, exc), "ran_at": time.time()}
         )
@@ -847,9 +869,13 @@ def kb_cleaning_report() -> Dict[str, Any]:
 
 @app.post("/api/v1/kb/clean", tags=["知识库"], summary="重新执行清洗")
 def kb_clean(force: bool = Query(False, description="true 则清空重建")) -> Dict[str, Any]:
-    from scripts.clean_and_seed_db import run as seed_run
+    seed_run = _seed_runner()
 
-    stats = seed_run(force=force)
+    try:
+        stats = seed_run(force=force)
+    except Exception as exc:
+        logger.exception("重新清洗失败: %s", exc)
+        raise HTTPException(status_code=500, detail="清洗失败：{}".format(exc)) from exc
     CLEANING_STATE.update({"report": stats, "ran_at": time.time(), "error": None})
     return {"report": stats, "connection": db_ping()}
 

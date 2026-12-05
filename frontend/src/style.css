@@ -1,4 +1,5 @@
 :root {
+  color-scheme: dark;
   --bg: #060910;
   --bg-soft: #0b1220;
   --panel: #0e1728;
@@ -385,7 +386,7 @@ label.field {
 input[type="text"],
 input[type="password"],
 input[type="url"],
-input[type="file"],
+input:not([type]),
 textarea,
 select {
   width: 100%;
@@ -605,4 +606,95 @@ input[type="range"] {
   .nav-status {
     display: none;
   }
+}
+
+
+/* ---------------- 原生表单控件：彻底去掉纯白底色 ---------------- */
+select {
+  appearance: none;
+  background-image: linear-gradient(45deg, transparent 50%, var(--muted) 50%),
+    linear-gradient(135deg, var(--muted) 50%, transparent 50%);
+  background-position: calc(100% - 18px) 50%, calc(100% - 13px) 50%;
+  background-size: 5px 5px, 5px 5px;
+  background-repeat: no-repeat;
+  padding-right: 34px;
+}
+
+select option,
+select optgroup {
+  background: #0f172a;
+  color: #e2e8f0;
+}
+
+input::placeholder,
+textarea::placeholder {
+  color: #5f7796;
+}
+
+input:-webkit-autofill,
+input:-webkit-autofill:hover,
+input:-webkit-autofill:focus {
+  -webkit-text-fill-color: #e2e8f0;
+  -webkit-box-shadow: 0 0 0 1000px #0f172a inset;
+  transition: background-color 9999s ease-out;
+}
+
+input[type="file"] {
+  color: var(--muted);
+}
+
+input[type="file"]::file-selector-button {
+  margin-right: 12px;
+  padding: 8px 14px;
+  border-radius: 8px;
+  border: 1px solid var(--border-strong);
+  background: #121d31;
+  color: #e2e8f0;
+  font-family: inherit;
+  cursor: pointer;
+}
+
+/* ---------------- 自定义拖拽上传框 ---------------- */
+.dropzone {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 26px 18px;
+  border: 1px dashed var(--border-strong);
+  border-radius: 12px;
+  background: #0a1322;
+  text-align: center;
+  cursor: pointer;
+  transition: 0.16s ease;
+}
+
+.dropzone:hover,
+.dropzone.dragging {
+  border-color: var(--cyan);
+  background: rgba(34, 211, 238, 0.06);
+}
+
+.dropzone input[type="file"] {
+  position: absolute;
+  inset: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+
+.dz-icon {
+  font-size: 22px;
+  color: var(--cyan);
+}
+
+.dz-title {
+  font-size: 13.5px;
+  color: var(--text);
+}
+
+.dz-hint {
+  font-size: 11.5px;
+  color: var(--dim);
 }

@@ -1,11 +1,12 @@
 <script setup>
 import { computed, nextTick, onMounted, ref, watch } from "vue";
-import { useRoute } from "vue-router";
+import { useRoute, useRouter } from "vue-router";
 import { modelConfig, openConfig } from "../composables/useConfig";
 import ReportModal from "../components/ReportModal.vue";
 import { loadState, saveState, clearState } from "../composables/usePersist";
 
 const route = useRoute();
+const router = useRouter();
 
 const DRILL = [
   "喂？是王女士本人吗？这里是市公安局经侦支队。我们查到你的身份证被人冒用，在异地开立了一个涉案账户，需要你配合做资金核查。",
@@ -19,10 +20,11 @@ const presets = [
   { label: "冒充客服退款", text: "您的快递丢失了，我们双倍赔付，请提供银行卡号和短信验证码，客服电话 400-8123-456" }
 ];
 
-const saved = loadState("honeypot", { messages: [], result: null, turnIndex: 0, sessionId: "" });
+const saved = loadState("honeypot", { messages: [], result: null, turns: [], turnIndex: 0, sessionId: "" });
 
 const messages = ref(saved.messages || []);
 const result = ref(saved.result || null);
+const turns = ref(saved.turns || []);
 const turnIndex = ref(saved.turnIndex || 0);
 const sessionId = ref(saved.sessionId || `HS-${Date.now().toString(36)}`);
 const input = ref("");
@@ -33,6 +35,7 @@ const error = ref("");
 const reportOpen = ref(false);
 const reportHash = ref("");
 const toast = ref("");
+const incoming = ref(loadState("hp.context", null));
 
 const scrollBox = ref(null);
 
@@ -45,6 +48,7 @@ function persist() {
   saveState("honeypot", {
     messages: messages.value,
     result: result.value,
+    turns: turns.value,
     turnIndex: turnIndex.value,
     sessionId: sessionId.value
   });
@@ -90,6 +94,7 @@ async function send() {
   try {
     const data = await chatOnce(text);
     result.value = data;
+    turns.value.push({ intent: data.intent, confidence: data.confidence });
     messages.value.push({ role: "ai", content: data.reply });
     turnIndex.value += 1;
     persist();
@@ -108,6 +113,7 @@ async function runDrill() {
   toast.value = "";
   messages.value = [];
   result.value = null;
+  turns.value = [];
   turnIndex.value = 0;
   sessionId.value = `HS-${Date.now().toString(36)}`;
   persist();
@@ -118,6 +124,7 @@ async function runDrill() {
       scrollToEnd();
       const data = await chatOnce(line);
       result.value = data;
+      turns.value.push({ intent: data.intent, confidence: data.confidence });
       messages.value.push({ role: "ai", content: data.reply });
       turnIndex.value += 1;
       persist();
@@ -141,7 +148,7 @@ async function sealConversation() {
       kind: "蜜罐对话摘要",
       content: [
         `会话 ${sessionId.value}，共 ${messages.value.length} 轮`,
-        `识别意图：${result.value?.intent || "—"}（置信度 ${((result.value?.confidence || 0) * 100).toFixed(0)}%）`,
+        `识别意图：${bestTurn.value?.intent || result.value?.intent || "—"}（置信度 ${(((bestTurn.value?.confidence ?? result.value?.confidence) || 0) * 100).toFixed(0)}%）`,
         cards.length ? `涉诈卡号：${cards.join("、")}` : "本轮未提取到卡号",
         `MCP 调用：${(result.value?.mcp_calls || []).length} 次`
       ].join("；"),
@@ -154,12 +161,59 @@ async function sealConversation() {
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
-    toast.value = `已固化到司法举证：第 ${data.item.index} 块，哈希 ${data.head_hash.slice(0, 12)}…`;
+    toast.value = `已固化到司法举证：第 ${data.item.index} 块`;
+    router.push({ path: "/evidence", query: { sealed: data.item.index } });
   } catch (err) {
     error.value = `固化失败：${err.message}`;
   } finally {
     sealing.value = false;
   }
+}
+
+const CATEGORY_BY_INTENT = [
+  ["公检法", "冒充公检法"],
+  ["客服", "冒充客服退款与理赔"],
+  ["刷单", "刷单返利与兼职"],
+  ["投资", "杀猪盘与虚假投资"],
+  ["熟人", "熟人借钱与换号诈骗"],
+  ["老板", "冒充老板与财务转账"],
+  ["贷款", "贷款征信与校园贷"],
+  ["验证码", "验证码与账户盗刷"],
+  ["屏幕", "屏幕共享与远程控制"],
+  ["换脸", "AI换脸与拟声冒充"]
+];
+
+const bestTurn = computed(() => {
+  if (!turns.value.length) return null;
+  return turns.value.reduce((acc, cur) => (cur.confidence > acc.confidence ? cur : acc), turns.value[0]);
+});
+
+function inferCategory() {
+  const intent = bestTurn.value?.intent || result.value?.intent || "";
+  const hit = CATEGORY_BY_INTENT.find(([word]) => intent.includes(word));
+  return hit ? hit[1] : "其他诈骗";
+}
+
+function sinkToKnowledge() {
+  if (!messages.value.length) return;
+  const scamLines = messages.value.filter((m) => m.role === "scam").map((m) => m.content);
+  const aiLines = messages.value.filter((m) => m.role === "ai").map((m) => m.content);
+  const cards = allCards.value;
+  const links = result.value?.entities?.links || [];
+
+  const payload = {
+    scene: `${bestTurn.value?.intent || result.value?.intent || "新套路"}（蜜罐会话 ${sessionId.value.slice(-6)}）`,
+    scamScript: scamLines.join("\n\n"),
+    counterStrategy: aiLines.length ? aiLines[aiLines.length - 1] : "保持周旋、拖延转账，记录对方账户信息",
+    category: inferCategory(),
+    riskLevel: cards.length || links.length ? "high" : "medium",
+    keywords: [...new Set([...(bestTurn.value?.intent ? [bestTurn.value.intent] : []), ...cards, ...links])]
+      .slice(0, 8)
+      .join(",")
+  };
+
+  saveState("kb.prefill", payload);
+  router.push({ path: "/cloud", query: { prefill: "1" } });
 }
 
 async function openReport() {
@@ -180,6 +234,7 @@ function reset() {
   error.value = "";
   toast.value = "";
   turnIndex.value = 0;
+  turns.value = [];
   clearState("honeypot");
 }
 
@@ -195,7 +250,7 @@ const reportSections = computed(() => {
     {
       title: "意图与情报",
       lines: [
-        `识别意图：${result.value?.intent || "—"}，置信度 ${((result.value?.confidence || 0) * 100).toFixed(0)}%`,
+        `识别意图：${bestTurn.value?.intent || result.value?.intent || "—"}，置信度 ${(((bestTurn.value?.confidence ?? result.value?.confidence) || 0) * 100).toFixed(0)}%`,
         `人设：${result.value?.persona || "—"}，生成方式：${result.value?.llm_used ? "真实大模型" : "RAG 模板"}`,
         allCards.value.length ? `涉诈卡号：${allCards.value.join("、")}` : "未提取到卡号"
       ]
@@ -239,6 +294,11 @@ onMounted(() => {
           <button class="btn ghost" style="padding: 6px 10px" @click="reset">清空</button>
         </div>
       </div>
+
+      <p v-if="incoming" class="notice" style="margin-top: 10px; font-size: 12.5px">
+        来自鉴伪：<strong>{{ incoming.filename }}</strong> · 风险 {{ incoming.risk }}（{{ incoming.verdict }}）·
+        {{ incoming.bpm }} BPM —— 建议先冻结转账，再让 AI 替身继续套取对方账户。
+      </p>
 
       <p class="dim" style="font-size: 12px; margin-top: 10px">
         当前模式：<span class="tag" :class="modelConfig.apiKey ? 'ok' : 'warn'">{{
@@ -289,11 +349,11 @@ onMounted(() => {
         <div class="kpi-row" style="grid-template-columns: repeat(2, minmax(0, 1fr))">
           <div class="kpi">
             <div class="kpi-label">识别意图</div>
-            <div class="kpi-value" style="font-size: 16px">{{ result.intent || "—" }}</div>
+            <div class="kpi-value" style="font-size: 16px">{{ bestTurn?.intent || result.intent || "—" }}</div>
           </div>
           <div class="kpi">
             <div class="kpi-label">置信度</div>
-            <div class="kpi-value">{{ (result.confidence * 100).toFixed(0) }}<small>%</small></div>
+            <div class="kpi-value">{{ ((bestTurn?.confidence ?? result.confidence) * 100).toFixed(0) }}<small>%</small></div>
           </div>
           <div class="kpi">
             <div class="kpi-label">当前人设</div>
@@ -347,6 +407,7 @@ onMounted(() => {
         <button class="btn" :disabled="!messages.length || sealing" @click="sealConversation">
           {{ sealing ? "固化中…" : "➡️ 一键固化到司法举证" }}
         </button>
+        <button class="btn ghost" :disabled="!messages.length" @click="sinkToKnowledge">📥 一键沉淀到知识库</button>
         <button class="btn ghost" :disabled="!messages.length" @click="openReport">📄 一键生成完整取证报告</button>
       </div>
       <p v-if="toast" class="notice" style="margin-top: 10px">{{ toast }}</p>

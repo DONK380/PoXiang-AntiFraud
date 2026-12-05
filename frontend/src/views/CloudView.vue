@@ -1,5 +1,9 @@
 <script setup>
 import { computed, onActivated, onDeactivated, onMounted, onUnmounted, reactive, ref } from "vue";
+import { useRoute } from "vue-router";
+import { loadState, clearState } from "../composables/usePersist";
+
+const route = useRoute();
 
 const health = ref(null);
 const latency = ref(null);
@@ -47,12 +51,20 @@ function stopPolling() {
 onMounted(() => {
   startPolling();
   loadCleaning();
+  if (route.query.prefill) {
+    const payload = loadState("kb.prefill", null);
+    if (applyPrefill(payload)) clearState("kb.prefill");
+  }
 });
 
 onActivated(() => {
   startPolling();
   loadRecent();
   loadCleaning();
+  if (route.query.prefill) {
+    const payload = loadState("kb.prefill", null);
+    if (applyPrefill(payload)) clearState("kb.prefill");
+  }
 });
 
 onDeactivated(stopPolling);
@@ -148,6 +160,72 @@ async function doSearch() {
   }
 }
 
+const CATEGORY_BY_INTENT = [
+  ["公检法", "冒充公检法"],
+  ["客服", "冒充客服退款与理赔"],
+  ["刷单", "刷单返利与兼职"],
+  ["投资", "杀猪盘与虚假投资"],
+  ["熟人", "熟人借钱与换号诈骗"],
+  ["老板", "冒充老板与财务转账"],
+  ["贷款", "贷款征信与校园贷"],
+  ["验证码", "验证码与账户盗刷"],
+  ["屏幕", "屏幕共享与远程控制"],
+  ["换脸", "AI换脸与拟声冒充"]
+];
+
+function categoryOf(intent) {
+  const hit = CATEGORY_BY_INTENT.find(([word]) => (intent || "").includes(word));
+  return hit ? hit[1] : "其他诈骗";
+}
+
+function applyPrefill(payload) {
+  if (!payload) return false;
+  evolve.scene = payload.scene || "";
+  evolve.scam_script = payload.scamScript || "";
+  evolve.counter_strategy = payload.counterStrategy || "";
+  evolve.category = payload.category || "未分类";
+  evolve.risk_level = payload.riskLevel || "high";
+  evolve.keywords = payload.keywords || "";
+  flywheelMsg.value = "已从蜜罐会话带入，确认内容后点「沉淀进知识库」";
+  return true;
+}
+
+async function fillFromHoneypot() {
+  flywheelMsg.value = "";
+  try {
+    const res = await fetch("/api/v1/history/honeypot?limit=1", { cache: "no-store" });
+    const data = await res.json();
+    const item = data.items && data.items[0];
+    if (item) {
+      const cards = item.entities?.cards || [];
+      const links = item.entities?.links || [];
+      applyPrefill({
+        scene: `${item.intent || "蜜罐会话"}（历史会话 ${String(item.session_id || "").slice(-6)}）`,
+        scamScript: item.utterance || "",
+        counterStrategy: item.reply || "",
+        category: categoryOf(item.intent),
+        riskLevel: cards.length || links.length ? "high" : "medium",
+        keywords: [...new Set([item.intent || "", ...cards, ...links])].slice(0, 8).join(",")
+      });
+      flywheelMsg.value = "已从最近蜜罐会话填充（含卡号与反制话术）";
+      return;
+    }
+  } catch (err) {
+    /* 无历史时走内置案例 */
+  }
+
+  applyPrefill({
+    scene: "冒充公检法（内置高危演示案例）",
+    scamScript:
+      "我是市公安局经侦支队的，你的身份证被人冒用开立了涉案账户，需要你把钱转到安全账户核查，卡号 6222 0202 0011 8899 356。",
+    counterStrategy: "保持周旋、反复确认对方身份与工号，拖延转账并记录收款卡号，同时通知家属与银行。",
+    category: "冒充公检法",
+    riskLevel: "high",
+    keywords: "公检法,安全账户,涉案,转账"
+  });
+  flywheelMsg.value = "暂无蜜罐历史，已填入内置高危演示案例";
+}
+
 async function submitEvolve() {
   if (!evolve.scene.trim() || !evolve.scam_script.trim() || !evolve.counter_strategy.trim()) {
     flywheelMsg.value = "场景、话术、反制策略三项都要填";
@@ -174,13 +252,16 @@ async function submitEvolve() {
     });
     const data = await res2.json();
     if (!res2.ok) throw new Error(data.detail || `HTTP ${res2.status}`);
-    flywheelMsg.value = `已沉淀 ${data.entry.id}，知识库 ${data.kb.documents} 条（热更新生效）`;
+    const scene = evolve.scene;
+    flywheelMsg.value = `已沉淀 ${data.entry.id} · 当前知识库 ${data.kb.documents} 条（热更新，下一次检索即生效）`;
     evolve.scene = "";
     evolve.scam_script = "";
     evolve.counter_strategy = "";
     evolve.keywords = "";
     await loadRecent();
     await refresh();
+    searchQuery.value = scene;
+    await doSearch();
   } catch (err) {
     flywheelMsg.value = `沉淀失败：${err.message}`;
   } finally {
@@ -417,6 +498,9 @@ onMounted(() => {
       </div>
 
       <div>
+        <button class="btn ghost" style="width: 100%; margin-bottom: 10px" @click="fillFromHoneypot">
+          ⚡ 从最近蜜罐会话一键填充
+        </button>
         <label class="field">沉淀一条新套路（写入后立即参与检索）</label>
         <input v-model="evolve.scene" placeholder="场景名称，如：冒充快递理赔" />
         <textarea v-model="evolve.scam_script" placeholder="诈骗话术原文" style="margin-top: 8px"></textarea>

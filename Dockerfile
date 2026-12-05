@@ -55,7 +55,8 @@ COPY modules/ ./modules/
 COPY data/ ./data/
 # 演示样本（370KB，<5MB）：前端「一键加载演示样本」直接读 /app/assets/demo
 COPY assets/ ./assets/
-COPY scripts/prefetch_models.py ./scripts/prefetch_models.py
+# 整个 scripts/ 目录都要进镜像：/api/v1/kb/clean 运行期会 import clean_and_seed_db
+COPY scripts/ ./scripts/
 
 # ---- 模型预置：11MB 视觉模型打进镜像，首次鉴伪从 85s 降到约 4s ----
 # 放在 USER 切换之前执行，下载完成后统一 chown 给 uid 10001

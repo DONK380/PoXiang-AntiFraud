@@ -17,8 +17,22 @@ const reportOpen = ref(false);
 const reportHash = ref("");
 const sealing = ref(false);
 const toast = ref("");
+const dragging = ref(false);
 
 const canRun = computed(() => !!file.value && !loading.value);
+
+function acceptFile(f) {
+  if (!f) return;
+  file.value = f;
+  fileName.value = f.name;
+  error.value = "";
+}
+
+function onDrop(event) {
+  dragging.value = false;
+  const f = event.dataTransfer?.files?.[0];
+  if (f) acceptFile(f);
+}
 
 function pick(event) {
   const f = event.target.files?.[0];
@@ -123,6 +137,14 @@ async function sealToEvidence() {
 }
 
 function toHoneypot() {
+  if (result.value) {
+    saveState("hp.context", {
+      risk: result.value.risk_score,
+      verdict: result.value.verdict,
+      bpm: result.value.liveness.bpm,
+      filename: fileName.value || result.value.request_id
+    });
+  }
   router.push({ path: "/honeypot", query: { from: "liveness" } });
 }
 
@@ -226,6 +248,14 @@ const reportSections = computed(() => {
       ]
     : ["本次未取得物理检测结果"];
   return [
+    {
+      title: "案件摘要",
+      lines: [
+        `检材：${fileName.value || r.request_id}`,
+        `检测时间：${new Date().toLocaleString()}，请求号 ${r.request_id}`,
+        `结论：${r.verdict}（综合风险 ${r.risk_score}）`
+      ]
+    },
     { title: "一句话结论", lines: [`${plain.value.title}。${plain.value.text}`] },
     {
       title: "活体鉴伪摘要",
@@ -264,7 +294,18 @@ onActivated(() => {
       <h2>① 选择样本</h2>
 
       <label class="field">上传视频（mp4 / mov / avi / mkv / webm）</label>
-      <input type="file" accept="video/*" @change="pick" />
+      <div
+        class="dropzone"
+        :class="{ dragging }"
+        @dragover.prevent="dragging = true"
+        @dragleave.prevent="dragging = false"
+        @drop.prevent="onDrop"
+      >
+        <input type="file" accept="video/*" @change="pick" />
+        <div class="dz-icon">⬆</div>
+        <div class="dz-title">{{ fileName || "点击选择视频，或直接把文件拖进来" }}</div>
+        <div class="dz-hint">≤ 500MB · 正脸、光线均匀、时长 3–15 秒效果最佳</div>
+      </div>
 
       <div class="divider"></div>
 
