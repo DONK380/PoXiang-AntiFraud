@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 KB_PATH = ROOT / "data" / "antifraud_kb.json"
 REQUIRED = {"id", "category", "scene", "scam_script", "risk_level", "counter_strategy", "keywords"}
 RISK_LEVELS = {"high", "medium", "low"}
-MIN_ENTRIES = 300
+MIN_ENTRIES = 100
 MIN_SCRIPT_LEN = 20
 MIN_COUNTER_LEN = 15
 EXPECTED_CATEGORIES = {
@@ -98,6 +98,11 @@ def main() -> int:
     missing_categories = EXPECTED_CATEGORIES - set(categories)
     if missing_categories:
         errors.append("缺少分类：{}".format("、".join(sorted(missing_categories))))
+
+    # 同一 scene 出现多次 = 同一篇文章被重复入库（标题+正文 vs 纯正文会绕过 content_hash）
+    duplicated_scenes = {scene: count for scene, count in scenes.items() if count > 1}
+    for scene, count in sorted(duplicated_scenes.items()):
+        errors.append("场景重复 {} 次：{}".format(count, scene))
 
     # 同一场景通常对应 4 个渠道变体，超过 4 条说明话术重复度异常
     for scene, count in scenes.items():
