@@ -729,6 +729,18 @@ input[type="file"]::file-selector-button {
   background: rgba(52, 211, 153, 0.08);
 }
 
+/* 第 4 档：样本不足 —— 沉稳灰蓝，不用红色（既不吓人也不暗示安全） */
+.vbanner.insufficient {
+  border-color: rgba(148, 163, 184, 0.55);
+  background: rgba(148, 163, 184, 0.1);
+}
+
+.vbanner.insufficient .vb-score {
+  color: var(--muted);
+  font-size: 15px;
+  align-self: center;
+}
+
 .vb-icon {
   font-size: 26px;
   line-height: 1;
@@ -762,6 +774,49 @@ input[type="file"]::file-selector-button {
 
 .vsec {
   margin-bottom: var(--gap-lg);
+}
+
+/* 第③段开头：风控处置标签（高风险红、中风险琥珀、低风险绿、样本不足灰） */
+.risk-action {
+  display: block;
+  margin: 0 0 10px;
+  padding: 9px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  border-left: 3px solid var(--muted);
+  background: var(--inset);
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--text);
+}
+
+.risk-action.high {
+  border-left-color: var(--red);
+  background: rgba(248, 113, 113, 0.08);
+}
+
+.risk-action.mid {
+  border-left-color: var(--amber);
+  background: rgba(251, 191, 36, 0.07);
+}
+
+.risk-action.low {
+  border-left-color: var(--green);
+  background: rgba(52, 211, 153, 0.07);
+}
+
+.risk-action.insufficient {
+  border-left-color: rgba(148, 163, 184, 0.8);
+  background: rgba(148, 163, 184, 0.08);
+}
+
+/* 合规留痕：编号 / 时间 / 类型 / 存证状态，辅助信息层级 */
+.compliance-line {
+  margin: 0 0 12px;
+  font-size: 11px;
+  line-height: 1.6;
+  color: var(--dim);
+  letter-spacing: 0.2px;
 }
 
 .vsec > h3 {

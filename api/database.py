@@ -61,11 +61,43 @@ class Base(DeclarativeBase):
     """所有 ORM 模型的基类。"""
 
 
+# 新增列的最小迁移：``create_all`` 只建新表，老库不会自动补列。
+# 不用 Alembic（不引新依赖），SQLite / PostgreSQL 都支持 ADD COLUMN。
+_NEW_COLUMNS = {
+    "video_detections": {"sufficiency": "VARCHAR(16) DEFAULT 'ok'"},
+    "honeypot_logs": {"report_id": "VARCHAR(32) DEFAULT ''"},
+}
+
+
+def _add_missing_columns() -> None:
+    """给已存在的老表补新列；任何失败都静默，不阻断建表与服务启动。"""
+    from sqlalchemy import inspect
+
+    try:
+        inspector = inspect(engine)
+    except Exception:
+        return
+    for table, columns in _NEW_COLUMNS.items():
+        try:
+            existing = {col["name"] for col in inspector.get_columns(table)}
+        except Exception:
+            continue
+        for name, ddl in columns.items():
+            if name in existing:
+                continue
+            try:
+                with engine.begin() as conn:
+                    conn.execute(text("ALTER TABLE {} ADD COLUMN {} {}".format(table, name, ddl)))
+            except Exception:
+                pass
+
+
 def init_db() -> None:
-    """建表（幂等）。"""
+    """建表（幂等），并给老库补齐本轮新增列。"""
     from api import models  # noqa: F401  —— 触发模型注册
 
     Base.metadata.create_all(bind=engine)
+    _add_missing_columns()
 
 
 def get_db() -> Generator[Session, None, None]:

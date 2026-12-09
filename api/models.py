@@ -36,6 +36,24 @@ class VideoDetection(Base):
     frames: Mapped[int] = mapped_column(Integer, default=0)
     elapsed_ms: Mapped[int] = mapped_column(Integer, default=0)
     physical_risk: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    # 数据充分性：ok / insufficient（画面条件不足时前端显示「暂无法判断」而不是低风险）
+    sufficiency: Mapped[str] = mapped_column(String(16), default="ok")
+    payload: Mapped[Dict[str, Any]] = mapped_column(JSON, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, index=True)
+
+
+class ImageDetection(Base):
+    """图片 / 截图鉴伪历史（原实现不落库，导致 PDF 端点无处取结论）。"""
+
+    __tablename__ = "image_detections"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    request_id: Mapped[str] = mapped_column(String(32), index=True, default="")
+    filename: Mapped[str] = mapped_column(String(255), default="")
+    risk_score: Mapped[float] = mapped_column(Float, default=0.0)
+    verdict: Mapped[str] = mapped_column(String(160), default="")
+    elapsed_ms: Mapped[int] = mapped_column(Integer, default=0)
+    sufficiency: Mapped[str] = mapped_column(String(16), default="ok")
     payload: Mapped[Dict[str, Any]] = mapped_column(JSON, default=dict)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, index=True)
 
@@ -44,6 +62,8 @@ class HoneypotLog(Base):
     __tablename__ = "honeypot_logs"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    # 一会话一编号：首轮生成，后续轮次复用（PDF 端点按 session_id 回查）
+    report_id: Mapped[str] = mapped_column(String(32), index=True, default="")
     session_id: Mapped[str] = mapped_column(String(48), index=True, default="")
     turn_index: Mapped[int] = mapped_column(Integer, default=0)
     utterance: Mapped[str] = mapped_column(Text, default="")

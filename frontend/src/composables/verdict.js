@@ -11,10 +11,13 @@ const HIGH_INTENT_WORDS = [
   "AI换脸", "换脸", "拟声", "数字人", "裸聊", "博彩"
 ];
 
+// 先稳情绪再给动作：横幅第一句先安抚，第二句给可执行动作，避免「机器判官」口气。
 const BANNERS = {
-  high: { tone: "high", icon: "🚨", title: "高度疑似 AI 换脸/涉诈，切勿转账，请立即挂断！" },
-  mid: { tone: "mid", icon: "⚠️", title: "存在可疑特征，请通过原手机号二次核实" },
-  low: { tone: "low", icon: "✅", title: "暂未发现明显伪造痕迹，涉及大额资金仍建议电话确认" }
+  high: { tone: "high", icon: "🚨", title: "先别慌，对方高度疑似伪造身份。请立即按下面三步操作" },
+  mid: { tone: "mid", icon: "⚠️", title: "有点可疑，先别急着转账，按下面三步核验一下" },
+  low: { tone: "low", icon: "✅", title: "这次没发现明显伪造迹象，涉及大额资金仍建议再确认一下" },
+  // 第 4 档：样本不足。用沉稳灰/amber，不用红色 —— 它不代表「高危」，也不代表「安全」
+  insufficient: { tone: "insufficient", icon: "🛈", title: "当前画面条件不足 · 建议转人工二次核验" }
 };
 
 const ACTIONS = {
@@ -32,6 +35,11 @@ const ACTIONS = {
     "暂未发现明显伪造痕迹，但仍建议核对来源与对方身份",
     "涉及大额资金时，用原手机号或官方渠道二次确认后再操作",
     "保留原始文件与设备信息，避免二次压缩影响后续取证"
+  ],
+  insufficient: [
+    "把这次结果当作「没查清」，不要当成「已确认安全」",
+    "转人工电话二次核验：用你原本知道的号码回拨，不要用对方提供的联系方式",
+    "换个光线充足、正脸正对镜头、时长 5 秒以上的环境重试一次"
   ]
 };
 
@@ -177,4 +185,67 @@ export function honeypotLevel(result) {
 /** 档位 → 2~3 条行动建议 */
 export function actionsOf(level) {
   return ACTIONS[level] || ACTIONS.low;
+}
+
+/** 档位 → 一句可直接执行的风控处置标签（第③段开头、PDF 页内、复制文案共用） */
+export function riskActionOf(level) {
+  return (
+    {
+      high: "建议立即阻断交易 / 挂断通话，并冻结可疑收款方",
+      mid: "建议挂起当前业务，转人工电话二次核验",
+      low: "低风险，可正常推进业务（涉及大额资金仍建议复核）",
+      insufficient: "画面条件不足，建议转人工电话二次核验"
+    }[level] || "建议转人工电话二次核验"
+  );
+}
+
+/** 档位 → 一句话结论（复制文案 / 报告用，比横幅更短） */
+export function conclusionOf(level) {
+  return (
+    {
+      high: "高度疑似 AI 换脸/涉诈",
+      mid: "存在可疑特征，建议人工复核",
+      low: "未发现明显伪造痕迹",
+      insufficient: "当前画面条件不足，建议转人工二次核验"
+    }[level] || "存在可疑特征，建议人工复核"
+  );
+}
+
+/** 后端判的低置信度兜底：视频取 liveness.data_sufficiency，图片取顶层 data_sufficiency */
+export function sufficiencyOf(result) {
+  const data = result?.liveness?.data_sufficiency || result?.data_sufficiency || {};
+  const reasons = Array.isArray(data.reasons) ? data.reasons.filter(Boolean) : [];
+  return { level: data.level === "insufficient" ? "insufficient" : "ok", reasons };
+}
+
+/** 是否按「样本不足」展示：有数据充分性标记就降级，人工挑战已定性时不覆盖 */
+export function isInsufficient(result, overrideLevel) {
+  if (overrideLevel === "high" || overrideLevel === "mid") return false;
+  return sufficiencyOf(result).level === "insufficient";
+}
+
+/** 合规留痕小字：编号 / 时间 / 类型 / 存证状态，数据全部来自后端返回值 */
+export function complianceLineOf({ reportId, detectedAt, kindLabel, evidenceState }) {
+  return [
+    `报告编号 ${reportId || "—"}`,
+    `检测时间 ${detectedAt || "—"}`,
+    kindLabel || "反诈鉴伪",
+    evidenceState || "已生成 SHA-256 防篡改指纹"
+  ].join("  ·  ");
+}
+
+/** 一键复制简明结论（四个结论区 + 取证报告共用同一文案口径） */
+export function copySummaryOf({ reportId, detectedAt, kindLabel, level, reasons = [], action }) {
+  const lines = [
+    `【破相反诈核验】报告编号 ${reportId || "—"}`,
+    `检测时间：${detectedAt || "—"}  |  类型：${kindLabel || "反诈鉴伪"}`,
+    `结论：${conclusionOf(level)}`
+  ];
+  const why = reasons.filter(Boolean).slice(0, 3);
+  if (why.length) {
+    lines.push(`原因：${why.map((reason, i) => `${i + 1}) ${reason}`).join("  ")}`);
+  }
+  lines.push(`建议动作：${action || riskActionOf(level)}`);
+  lines.push("—— 本结论由破相 PoXiang 自动生成，可转发 96110 或粘贴至工单");
+  return lines.join("\n");
 }

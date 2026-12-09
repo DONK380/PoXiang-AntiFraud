@@ -1,12 +1,20 @@
 <script setup>
 import { computed, ref } from "vue";
+import { copyToClipboard } from "../composables/useClipboard";
 
 const props = defineProps({
   open: { type: Boolean, default: false },
   title: { type: String, default: "取证报告" },
   sections: { type: Array, default: () => [] },
   hash: { type: String, default: "" },
-  meta: { type: Object, default: () => ({}) }
+  meta: { type: Object, default: () => ({}) },
+  // 风控处置标签：渲染在「下一步建议」段落上方，与四区页面口径一致
+  riskAction: { type: String, default: "" },
+  riskTone: { type: String, default: "" },
+  // 简明结论（后端数据口径），为空时回落到完整纯文本
+  summary: { type: String, default: "" },
+  // 服务端生成的真 PDF（Vue 里的「导出」原本只是 window.print）
+  pdfUrl: { type: String, default: "" }
 });
 const emit = defineEmits(["close"]);
 
@@ -30,13 +38,9 @@ const plainText = computed(() => {
 });
 
 async function copyText() {
-  try {
-    await navigator.clipboard.writeText(plainText.value);
-    copied.value = true;
-    setTimeout(() => (copied.value = false), 1600);
-  } catch (err) {
-    copied.value = false;
-  }
+  const ok = await copyToClipboard(props.summary || plainText.value);
+  copied.value = ok;
+  setTimeout(() => (copied.value = false), 1600);
 }
 
 function printReport() {
@@ -62,6 +66,9 @@ function printReport() {
         </div>
 
         <section v-for="(sec, i) in headline" :key="'h' + i">
+          <p v-if="riskAction && sec.title && sec.title.includes('建议')" class="risk-action" :class="riskTone">
+            📌 {{ riskAction }}
+          </p>
           <h4>{{ sec.title }}</h4>
           <p v-for="(line, j) in sec.lines" :key="j">{{ line }}</p>
         </section>
@@ -82,7 +89,10 @@ function printReport() {
       </div>
 
       <div class="actions no-print">
-        <button class="btn ghost" @click="copyText">{{ copied ? "已复制" : "复制纯文本简报" }}</button>
+        <button class="btn ghost" @click="copyText">{{ copied ? "已复制" : "📋 一键复制简明结论" }}</button>
+        <a v-if="pdfUrl" :href="pdfUrl" target="_blank" rel="noopener" class="btn ghost link-btn">
+          📄 下载司法级 PDF
+        </a>
         <button class="btn primary" @click="printReport">打印 / 导出 PDF</button>
       </div>
     </div>
@@ -189,6 +199,44 @@ section p {
   margin-top: 18px;
   font-size: 11.5px;
   color: #6b7d97;
+}
+
+/* 报告是浅底文档，处置标签要覆盖全站的深色变量，避免浅字浅底看不清 */
+.risk-action {
+  margin: 16px 0 6px;
+  padding: 9px 12px;
+  border-left: 3px solid #3b6ea5;
+  border-radius: 6px;
+  background: #eef4fb;
+  color: #16233a;
+  font-size: 13px;
+  line-height: 1.65;
+}
+
+.risk-action.high {
+  border-left-color: #c0392b;
+  background: #fdecea;
+}
+
+.risk-action.mid {
+  border-left-color: #b8860b;
+  background: #fdf6e3;
+}
+
+.risk-action.low {
+  border-left-color: #1e8449;
+  background: #eaf6ee;
+}
+
+.risk-action.insufficient {
+  border-left-color: #64748b;
+  background: #f1f5f9;
+}
+
+.link-btn {
+  text-decoration: none;
+  display: inline-flex;
+  align-items: center;
 }
 
 .actions {

@@ -271,8 +271,28 @@ def analyze_video(
         total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
         duration = total_frames / src_fps if total_frames > 0 else 0.0
         if duration and duration < MIN_DURATION_S:
-            raise RppgError(
-                "视频过短（{:.1f} 秒），rPPG 至少需要 {:.0f} 秒画面".format(duration, MIN_DURATION_S)
+            # 不抛 422：过短属于「样本不足」而不是「服务异常」，交给上层标 insufficient，
+            # 前端显示「暂无法判断 + 转人工核验」，避免把后端错误栈暴露给用户。
+            return RppgResult(
+                bpm=0.0,
+                snr_db=0.0,
+                waveform=np.zeros(0),
+                reference=np.zeros(0),
+                times=np.zeros(0),
+                fps=float(src_fps),
+                duration=float(duration),
+                frames_analyzed=0,
+                face_ratio=0.0,
+                quality=0.0,
+                roi="未取到有效 ROI",
+                source="video",
+                truncated=False,
+                source_duration=float(duration),
+                warnings=[
+                    "视频过短（{:.1f} 秒），样本不足以判断，建议转人工二次核验".format(duration)
+                ],
+                static_scene=False,
+                timings={"decode_s": 0.0, "roi_s": 0.0, "signal_s": 0.0, "frames": 0, "fps": round(float(src_fps), 1)},
             )
 
         step = max(1, int(round(src_fps / max(1.0, sample_fps))))

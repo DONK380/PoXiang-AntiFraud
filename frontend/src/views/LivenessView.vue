@@ -4,7 +4,17 @@ import { useRouter } from "vue-router";
 import ReportModal from "../components/ReportModal.vue";
 import ImageForensics from "./ImageForensics.vue";
 import { loadState, saveState, clearState } from "../composables/usePersist";
-import { actionsOf, bannerOf, explainLiveness, levelOfScore } from "../composables/verdict";
+import {
+  actionsOf,
+  bannerOf,
+  complianceLineOf,
+  copySummaryOf,
+  explainLiveness,
+  levelOfScore,
+  riskActionOf,
+  sufficiencyOf
+} from "../composables/verdict";
+import { copyToClipboard } from "../composables/useClipboard";
 
 const router = useRouter();
 
@@ -20,6 +30,7 @@ const reportHash = ref("");
 const sealing = ref(false);
 const toast = ref("");
 const dragging = ref(false);
+const copied = ref(false);
 
 
 /* ---------------- 解析流水线可视化 ---------------- */
@@ -413,10 +424,21 @@ const riskTag = computed(() => {
 const plain = computed(() => {
   if (!result.value) return null;
   // 四段式：① 横幅按「含人工挑战后的建议风险」定性 ② 人话解释带具体数值 ③ 按档位给动作
-  const level = levelOfScore(effectiveRisk.value);
+  // 后端判数据不足时降级到第 4 档（不显示风险分，避免被读成「安全」）
+  const insufficient = sufficiencyOf(result.value).level === "insufficient";
+  // 静态图 / 冻结帧同时具备「样本不足」与「高风险」两种属性：风险已经判到高位时
+  // 仍按高风险告警，避免把明确的攻击画面说成「没查清」；低/中分才降级为「暂无法判断」
+  const level =
+    insufficient && !challenge.verdict && Number(effectiveRisk.value) < 60
+      ? "insufficient"
+      : levelOfScore(effectiveRisk.value);
+  const reasons = sufficiencyOf(result.value).reasons.map((reason) => `这次没能下结论：${reason}`);
+  const why = [...reasons, ...explainLiveness(result.value)];
   return {
     ...bannerOf(level),
-    why: explainLiveness(result.value),
+    level,
+    scoreText: level === "insufficient" ? "暂无法判断" : effectiveRisk.value,
+    why: why.slice(0, 3),
     actions: actionsOf(level)
   };
 });
@@ -488,6 +510,37 @@ const reportSections = computed(() => {
     { title: "物理破防事件", tech: true, lines: physicalLines }
   ];
 });
+
+// 合规留痕 / 结论复制 / 服务端 PDF：数据全部来自后端返回值，前端只负责拼展示
+const reportId = computed(() => result.value?.request_id || "");
+const kindLabel = "视频活体鉴伪";
+const complianceLine = computed(() =>
+  complianceLineOf({ reportId: reportId.value, detectedAt: result.value?.detected_at, kindLabel })
+);
+const copySummary = computed(() => {
+  if (!result.value || !plain.value) return "";
+  return copySummaryOf({
+    reportId: reportId.value,
+    detectedAt: result.value.detected_at,
+    kindLabel,
+    level: plain.value.level,
+    reasons: plain.value.why,
+    action: riskActionOf(plain.value.level)
+  });
+});
+const pdfUrl = computed(() =>
+  reportId.value ? `/api/v1/report/pdf?kind=video&request_id=${encodeURIComponent(reportId.value)}` : ""
+);
+
+async function copyConclusion() {
+  const ok = await copyToClipboard(copySummary.value);
+  copied.value = ok;
+  toast.value = ok ? "简明结论已复制，可直接粘贴到工单或转发" : "复制失败，请手动选中下方文字";
+  setTimeout(() => {
+    copied.value = false;
+    toast.value = "";
+  }, 2400);
+}
 
 onMounted(() => {
   loadSamples();
@@ -623,10 +676,12 @@ onUnmounted(() => {
       </div>
 
       <template v-if="result">
+        <p v-if="plain" class="compliance-line">{{ complianceLine }}</p>
+
         <div v-if="plain" class="vbanner" :class="plain.tone">
           <span class="vb-icon">{{ plain.icon }}</span>
           <strong class="vb-title">{{ plain.title }}</strong>
-          <span class="vb-score">{{ effectiveRisk }}</span>
+          <span class="vb-score">{{ plain.scoreText }}</span>
         </div>
 
         <section v-if="plain" class="vsec">
@@ -639,6 +694,7 @@ onUnmounted(() => {
 
         <section v-if="plain" class="vsec">
           <h3>现在该怎么办</h3>
+          <p class="risk-action" :class="plain.level">📌 {{ riskActionOf(plain.level) }}</p>
           <ol class="vactions">
             <li v-for="(line, i) in plain.actions" :key="i">{{ line }}</li>
           </ol>
@@ -647,6 +703,9 @@ onUnmounted(() => {
         <div class="flow-actions">
           <button class="btn" :disabled="sealing" @click="sealToEvidence">
             {{ sealing ? "固化中…" : "➡️ 一键固化到司法举证" }}
+          </button>
+          <button class="btn ghost" @click="copyConclusion">
+            {{ copied ? "✅ 已复制" : "📋 一键复制简明结论" }}
           </button>
           <button class="btn ghost" @click="toHoneypot">🍯 转入 AI 蜜罐反制</button>
           <button class="btn ghost" @click="openFullReport">📄 一键生成完整取证报告</button>
@@ -917,6 +976,10 @@ onUnmounted(() => {
     :sections="reportSections"
     :hash="reportHash"
     :meta="{ reportId: result?.request_id }"
+    :risk-action="plain ? riskActionOf(plain.level) : ''"
+    :risk-tone="plain?.level || ''"
+    :summary="copySummary"
+    :pdf-url="pdfUrl"
     @close="reportOpen = false"
   />
 </template>

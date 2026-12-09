@@ -2,7 +2,17 @@
 import { computed, onMounted, ref } from "vue";
 import { useRouter } from "vue-router";
 import { loadState, saveState } from "../composables/usePersist";
-import { actionsOf, bannerOf, explainImage, levelOfScore } from "../composables/verdict";
+import {
+  actionsOf,
+  bannerOf,
+  complianceLineOf,
+  copySummaryOf,
+  explainImage,
+  levelOfScore,
+  riskActionOf,
+  sufficiencyOf
+} from "../composables/verdict";
+import { copyToClipboard } from "../composables/useClipboard";
 
 const router = useRouter();
 
@@ -89,13 +99,54 @@ async function analyze() {
   }
 }
 
-const level = computed(() => levelOfScore(result.value?.risk_score));
+const level = computed(() => {
+  const score = Number(result.value?.risk_score) || 0;
+  // 样本不足但风险已判到高位时仍按高风险告警，只把低/中分降级为「暂无法判断」
+  if (sufficiencyOf(result.value).level === "insufficient" && score < 60) return "insufficient";
+  return levelOfScore(score);
+});
 
 const banner = computed(() => bannerOf(level.value));
 
-const why = computed(() => explainImage(result.value));
+const why = computed(() => {
+  const reasons = sufficiencyOf(result.value).reasons.map((reason) => `这次没能下结论：${reason}`);
+  return [...reasons, ...explainImage(result.value)].slice(0, 3);
+});
 
 const actions = computed(() => actionsOf(level.value));
+
+const scoreText = computed(() => (level.value === "insufficient" ? "暂无法判断" : result.value?.risk_score));
+
+const reportId = computed(() => result.value?.request_id || "");
+const kindLabel = "图片截图鉴伪";
+const complianceLine = computed(() =>
+  complianceLineOf({ reportId: reportId.value, detectedAt: result.value?.detected_at, kindLabel })
+);
+const copySummary = computed(() => {
+  if (!result.value) return "";
+  return copySummaryOf({
+    reportId: reportId.value,
+    detectedAt: result.value.detected_at,
+    kindLabel,
+    level: level.value,
+    reasons: why.value,
+    action: riskActionOf(level.value)
+  });
+});
+const pdfUrl = computed(() =>
+  reportId.value ? `/api/v1/report/pdf?kind=image&request_id=${encodeURIComponent(reportId.value)}` : ""
+);
+const copied = ref(false);
+
+async function copyConclusion() {
+  const ok = await copyToClipboard(copySummary.value);
+  copied.value = ok;
+  toast.value = ok ? "简明结论已复制，可直接粘贴到工单或转发" : "复制失败，请手动选中文字";
+  setTimeout(() => {
+    copied.value = false;
+    toast.value = "";
+  }, 2400);
+}
 
 function highlightStyle(box) {
   return {
@@ -210,10 +261,12 @@ onMounted(loadSamples);
       </div>
 
       <template v-if="result">
-        <div class="vbanner" :class="banner.tone" style="margin-top: 12px">
+        <p class="compliance-line" style="margin-top: 12px">{{ complianceLine }}</p>
+
+        <div class="vbanner" :class="banner.tone" style="margin-top: 8px">
           <span class="vb-icon">{{ banner.icon }}</span>
           <strong class="vb-title">{{ banner.title }}</strong>
-          <span class="vb-score">{{ result.risk_score }}</span>
+          <span class="vb-score">{{ scoreText }}</span>
         </div>
 
         <section class="vsec">
@@ -225,6 +278,7 @@ onMounted(loadSamples);
 
         <section class="vsec">
           <h3>现在该怎么办</h3>
+          <p class="risk-action" :class="level">📌 {{ riskActionOf(level) }}</p>
           <ol class="vactions">
             <li v-for="(line, i) in actions" :key="i">{{ line }}</li>
           </ol>
@@ -234,6 +288,17 @@ onMounted(loadSamples);
           <button class="btn primary" :disabled="sealing" @click="seal">
             {{ sealing ? "固化中…" : "🧾 一键固化到司法举证" }}
           </button>
+          <button class="btn ghost" @click="copyConclusion">
+            {{ copied ? "✅ 已复制" : "📋 一键复制简明结论" }}
+          </button>
+          <a
+            v-if="pdfUrl"
+            :href="pdfUrl"
+            target="_blank"
+            rel="noopener"
+            class="btn ghost"
+            style="text-decoration: none; display: inline-flex; align-items: center"
+          >📄 下载司法级 PDF</a>
         </div>
 
         <details class="vtech">

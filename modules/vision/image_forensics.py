@@ -326,6 +326,17 @@ def _llm_content(path: Path, timeout_hint: str = "") -> Dict[str, Any] | None:
         return None
 
 
+def _data_sufficiency(width: int, height: int) -> Dict[str, Any]:
+    """数据充分性：尺寸过小时 ELA / 人脸指标都不可靠，必须标记而不是给低分。
+
+    典型假阴性：16×16 纯黑 PNG 在旧实现里只有 26 分（低风险），会被读成「安全」。
+    """
+    reasons: List[str] = []
+    if min(int(width or 0), int(height or 0)) < 64:
+        reasons.append("图片尺寸过小，无法做可靠的篡改分析")
+    return {"level": "insufficient" if reasons else "ok", "reasons": reasons}
+
+
 def analyze_image(path: str | Path, use_llm: bool = False) -> Dict[str, Any]:
     """执行一次图片取证；任何单步失败都不阻断整体结论。"""
     path = Path(path)
@@ -420,6 +431,8 @@ def analyze_image(path: str | Path, use_llm: bool = False) -> Dict[str, Any]:
     return {
         "risk_score": round(score, 1),
         "verdict": verdict,
+        # 数据充分性由后端判（前端只展示），判据是原图尺寸而不是缩放后的分析图
+        "data_sufficiency": _data_sufficiency(full.width, full.height),
         "labels": labels,
         "points": points,
         "warnings": warnings,

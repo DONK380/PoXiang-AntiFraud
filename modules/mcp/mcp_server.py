@@ -15,15 +15,25 @@
 from __future__ import annotations
 
 import base64
+import functools
 import hashlib
 import io
 import ipaddress
 import json
 import re
+import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
+
+# 独立启动（python modules/mcp/mcp_server.py）时也要能 import api.report_id，
+# 与 scripts/clean_and_seed_db.py 的做法一致：把项目根塞进 sys.path。
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from api.report_id import stable_report_id  # noqa: E402  报告编号单一口径
 
 try:
     import requests
@@ -70,7 +80,6 @@ except Exception:  # pragma: no cover
 
 TZ8 = timezone(timedelta(hours=8))
 CJK_FONT = "STSong-Light"
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
 EVIDENCE_DIR = PROJECT_ROOT / "evidence"
 
 RISK_LEVELS = {"low", "medium", "high", "critical"}
@@ -328,9 +337,15 @@ def _check_threat_intel(target: str) -> Dict:
 
 
 class _NumberedCanvas(rl_canvas.Canvas if REPORTLAB_AVAILABLE else object):
-    """两遍渲染，实现「第 X 页 · 共 Y 页」。"""
+    """两遍渲染，实现「第 X 页 · 共 Y 页」，并顺带画每页页眉。
+
+    reportlab 5.x 没有 onFirstPage 钩子（传了会 TypeError），所以走自定义 canvas：
+    页眉参数在 :meth:`__init__` 里从 kwargs 取走，再在 :meth:`save` 的页面回放循环里绘制。
+    """
 
     def __init__(self, *args, **kwargs):
+        # 自定义参数必须 pop 掉，否则会原样传给底层 Canvas 触发 TypeError
+        self._header = kwargs.pop("header", None)
         rl_canvas.Canvas.__init__(self, *args, **kwargs)
         self._saved = []
 
@@ -342,9 +357,23 @@ class _NumberedCanvas(rl_canvas.Canvas if REPORTLAB_AVAILABLE else object):
         total = len(self._saved)
         for state in self._saved:
             self.__dict__.update(state)
+            self._draw_header()
             self._draw_footer(total)
             rl_canvas.Canvas.showPage(self)
         rl_canvas.Canvas.save(self)
+
+    def _draw_header(self) -> None:
+        """页眉四要素（两行）：正文 topMargin=50 → 顶边 y=792，页眉画在 y>800 不压正文。"""
+        header = self._header
+        if not header:
+            return
+        self.setFont(CJK_FONT, 8)
+        self.setFillColor(rl_colors.HexColor("#666666"))
+        right = A4[0] - 42
+        self.drawString(42, 812, "报告编号 {}".format(header.get("report_id") or "—"))
+        self.drawRightString(right, 812, "检测时间 {}".format(header.get("detected_at") or "—"))
+        self.drawString(42, 801, "检测类型 {}".format(header.get("kind") or "综合鉴伪"))
+        self.drawRightString(right, 801, "存证状态 {}".format(header.get("evidence") or "待生成"))
 
     def _draw_footer(self, total: int) -> None:
         self.setFont(CJK_FONT, 8)
@@ -475,8 +504,15 @@ def _generate_and_archive_pdf(report: Dict) -> Dict:
     styles = _styles()
 
     now = _now()
-    report_id = payload.get("report_id") or "PX-{}-{:04X}".format(now.strftime("%Y%m%d"), abs(hash(str(payload))) % 0xFFFF)
+    report_id = payload.get("report_id") or ""
+    if not report_id:
+        # 同一份 payload 幂等：重跑 / 重启后编号不变（旧实现用 hash() 带随机盐，不幂等）
+        try:
+            report_id = stable_report_id(payload)
+        except (TypeError, ValueError):
+            report_id = stable_report_id({key: str(value) for key, value in payload.items()})
     generated_at = payload.get("generated_at") or now.strftime("%Y-%m-%d %H:%M:%S") + " UTC+8"
+    detected_at = payload.get("detected_at") or payload.get("generated_at") or now.strftime("%Y-%m-%d %H:%M:%S")
     bpm = float(payload.get("bpm") or 0.0)
     snr = float(payload.get("snr_db") or 0.0)
     risk = payload.get("risk_score", 0)
@@ -527,34 +563,44 @@ def _generate_and_archive_pdf(report: Dict) -> Dict:
     quality_text = "未提供" if quality is None else "{:.0f}%".format(float(quality) * 100)
 
     # 第 1 页只放「人话」，技术数值（BPM/SNR/哈希）全部后移到附页
+    # 图片 / 蜜罐链路没有 rPPG 与物理破防，不能套用心率与画面稳定性的措辞
+    report_kind = str(payload.get("kind") or "video")
     plain_points = []
-    if bpm:
+    if report_kind in ("image", "honeypot"):
         plain_points.append(
-            "心率信号：画面中检出约 {:.0f} 次/分的脉搏节律，{}。".format(
-                bpm, "处于常见生理区间" if 40 <= bpm <= 180 else "偏离常见生理区间，需结合信号质量复核"
-            )
+            "图像取证：已完成 ELA 误差水平、EXIF 元数据与人脸边缘三项本地检测，前处理痕迹见附页。"
+            if report_kind == "image"
+            else "会话分析：结论基于多轮对话的意图识别与已提取的涉诈实体，未做人脸鉴伪。"
         )
+        plain_points.append("检材范围：{}。".format(data_source))
     else:
-        plain_points.append("心率信号：本次未提取到稳定的脉搏节律，画面可能不是真实活体。")
-    if snr >= 6:
-        signal_text = "脉搏波清晰，信号强度足以支撑判断"
-    elif snr >= 3:
-        signal_text = "脉搏波可辨，信号强度基本可用"
-    else:
-        signal_text = "脉搏波偏弱、噪声较多，结论需谨慎"
-    plain_points.append("信号质量：{}。".format(signal_text))
-    if events:
-        first_event = events[0]
-        if first_event["t"] is not None:
+        if bpm:
             plain_points.append(
-                "画面稳定性：共记录 {} 处物理破防异常，首处在 {} 出现「{}」。".format(
-                    len(events), _fmt_event_time(first_event["t"]), first_event["kind"]
+                "心率信号：画面中检出约 {:.0f} 次/分的脉搏节律，{}。".format(
+                    bpm, "处于常见生理区间" if 40 <= bpm <= 180 else "偏离常见生理区间，需结合信号质量复核"
                 )
             )
         else:
-            plain_points.append("画面稳定性：共记录 {} 处物理破防异常。".format(len(events)))
-    else:
-        plain_points.append("画面稳定性：逐帧扫描未发现关键点跳变或边缘错位。")
+            plain_points.append("心率信号：本次未提取到稳定的脉搏节律，画面可能不是真实活体。")
+        if snr >= 6:
+            signal_text = "脉搏波清晰，信号强度足以支撑判断"
+        elif snr >= 3:
+            signal_text = "脉搏波可辨，信号强度基本可用"
+        else:
+            signal_text = "脉搏波偏弱、噪声较多，结论需谨慎"
+        plain_points.append("信号质量：{}。".format(signal_text))
+        if events:
+            first_event = events[0]
+            if first_event["t"] is not None:
+                plain_points.append(
+                    "画面稳定性：共记录 {} 处物理破防异常，首处在 {} 出现「{}」。".format(
+                        len(events), _fmt_event_time(first_event["t"]), first_event["kind"]
+                    )
+                )
+            else:
+                plain_points.append("画面稳定性：共记录 {} 处物理破防异常。".format(len(events)))
+        else:
+            plain_points.append("画面稳定性：逐帧扫描未发现关键点跳变或边缘错位。")
 
     action_lines = {
         "high": [
@@ -611,6 +657,19 @@ def _generate_and_archive_pdf(report: Dict) -> Dict:
         Paragraph("二、通俗分析要点", styles["h2"]),
         *[Paragraph("· " + line, styles["base"]) for line in plain_points],
     ]))
+
+    # 风控处置标签：按档位给一句可直接执行的动作，放在「三、行动建议」上方
+    risk_action = {
+        "high": "建议立即阻断交易 / 挂断通话，并冻结可疑收款方",
+        "mid": "建议挂起当前业务，转人工电话二次核验",
+        "low": "低风险，可正常推进业务（涉及大额资金仍建议复核）",
+    }[level]
+    badge_style = ParagraphStyle(
+        "px-badge", parent=styles["base"], fontSize=10.5, leading=17,
+        textColor=rl_colors.HexColor(level_color),
+    )
+    story.append(Paragraph("风险处置：{}".format(risk_action), badge_style))
+    story.append(Spacer(1, 4))
 
     story.append(KeepTogether([
         Paragraph("三、行动建议", styles["h2"]),
@@ -680,7 +739,16 @@ def _generate_and_archive_pdf(report: Dict) -> Dict:
         Paragraph("取证人员：________________　　审核人：________________　　日期：________________", styles["sign"]),
     ]))
 
-    doc.build(story, canvasmaker=_NumberedCanvas)
+    header = {
+        "report_id": report_id,
+        "detected_at": detected_at,
+        "kind": {"video": "视频活体鉴伪", "image": "图片截图鉴伪", "honeypot": "蜜罐会话反制"}.get(
+            str(payload.get("kind") or ""), "综合鉴伪"
+        ),
+        # payload_hash 必定在生成时算出，故常态是「已生成」；只有 reportlab 降级才写待生成
+        "evidence": "已生成 SHA-256 防篡改指纹" if payload_hash else "待生成",
+    }
+    doc.build(story, canvasmaker=functools.partial(_NumberedCanvas, header=header))
     data = buf.getvalue()
 
     EVIDENCE_DIR.mkdir(parents=True, exist_ok=True)

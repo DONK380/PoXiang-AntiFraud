@@ -5,7 +5,16 @@ import { modelConfig, openConfig } from "../composables/useConfig";
 import ReportModal from "../components/ReportModal.vue";
 import { loadState, saveState, clearState } from "../composables/usePersist";
 import { buildKeywords, buildScene, inferCategory as inferCategoryByText, isDirty } from "../composables/useClassify";
-import { actionsOf, bannerOf, explainHoneypot, honeypotLevel } from "../composables/verdict";
+import {
+  actionsOf,
+  bannerOf,
+  complianceLineOf,
+  copySummaryOf,
+  explainHoneypot,
+  honeypotLevel,
+  riskActionOf
+} from "../composables/verdict";
+import { copyToClipboard } from "../composables/useClipboard";
 
 const route = useRoute();
 const router = useRouter();
@@ -267,6 +276,40 @@ const banner = computed(() => bannerOf(level.value));
 const why = computed(() => explainHoneypot(mergedVerdict.value));
 const actions = computed(() => actionsOf(level.value));
 
+// 合规留痕 / 复制 / PDF：report_id、检测时间都取后端返回值（会话级编号，首轮固定）
+const reportId = computed(() => result.value?.report_id || "");
+const kindLabel = "蜜罐会话反制";
+const complianceLine = computed(() =>
+  complianceLineOf({ reportId: reportId.value, detectedAt: result.value?.detected_at, kindLabel })
+);
+const copySummary = computed(() => {
+  if (!result.value) return "";
+  return copySummaryOf({
+    reportId: reportId.value,
+    detectedAt: result.value.detected_at,
+    kindLabel,
+    level: level.value,
+    reasons: why.value,
+    action: riskActionOf(level.value)
+  });
+});
+const pdfUrl = computed(() =>
+  sessionId.value
+    ? `/api/v1/report/pdf?kind=honeypot&session_id=${encodeURIComponent(sessionId.value)}`
+    : ""
+);
+const copied = ref(false);
+
+async function copyConclusion() {
+  const ok = await copyToClipboard(copySummary.value);
+  copied.value = ok;
+  toast.value = ok ? "简明结论已复制，可直接粘贴到工单或转发" : "复制失败，请手动选中文字";
+  setTimeout(() => {
+    copied.value = false;
+    toast.value = "";
+  }, 2400);
+}
+
 function inferCategory() {
   const intent = bestTurn.value?.intent || result.value?.intent || "";
   const hit = CATEGORY_BY_INTENT_FALLBACK.find(([word]) => intent.includes(word));
@@ -464,6 +507,8 @@ onMounted(scrollToEnd);
       </div>
 
       <template v-else>
+        <p class="compliance-line">{{ complianceLine }}</p>
+
         <div class="vbanner" :class="banner.tone">
           <span class="vb-icon">{{ banner.icon }}</span>
           <strong class="vb-title">{{ banner.title }}</strong>
@@ -478,6 +523,7 @@ onMounted(scrollToEnd);
 
         <section class="vsec">
           <h3>现在该怎么办</h3>
+          <p class="risk-action" :class="level">📌 {{ riskActionOf(level) }}</p>
           <ol class="vactions">
             <li v-for="(line, i) in actions" :key="i">{{ line }}</li>
           </ol>
@@ -553,6 +599,9 @@ onMounted(scrollToEnd);
         <button class="btn" :disabled="!messages.length || sealing" @click="sealConversation">
           {{ sealing ? "固化中…" : "➡️ 一键固化到司法举证" }}
         </button>
+        <button class="btn ghost" :disabled="!result" @click="copyConclusion">
+          {{ copied ? "✅ 已复制" : "📋 一键复制简明结论" }}
+        </button>
         <button class="btn ghost" :disabled="!messages.length" @click="sinkToKnowledge">📥 一键沉淀到知识库</button>
         <button class="btn ghost" :disabled="!messages.length" @click="openReport">📄 一键生成完整取证报告</button>
       </div>
@@ -565,7 +614,11 @@ onMounted(scrollToEnd);
     title="蜜罐反制完整取证报告"
     :sections="reportSections"
     :hash="reportHash"
-    :meta="{ reportId: sessionId }"
+    :meta="{ reportId: reportId || sessionId }"
+    :risk-action="result ? riskActionOf(level) : ''"
+    :risk-tone="level"
+    :summary="copySummary"
+    :pdf-url="pdfUrl"
     @close="reportOpen = false"
   />
 </template>

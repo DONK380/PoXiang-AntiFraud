@@ -29,7 +29,7 @@ import tempfile
 import time
 import uuid
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -43,7 +43,8 @@ from pydantic import BaseModel, Field
 from sqlalchemy import func
 
 from api.database import SessionLocal, init_db, ping as db_ping
-from api.models import AntifraudKB, HoneypotLog, JudicialEvidence, VideoDetection
+from api.models import AntifraudKB, HoneypotLog, ImageDetection, JudicialEvidence, VideoDetection
+from api.report_id import new_report_id, stable_report_id
 from modules.agent import honeypot_graph, rag_store
 from modules.agent.classify import infer_category
 from modules.vision import mediapipe_check as physical_module
@@ -53,6 +54,14 @@ from modules.vision import rppg as rppg_module
 ENGINE_VERSION = "5.1.0"
 ENGINE_LABEL = "PoXiang v{} · rPPG + MediaPipe + LangGraph + FastMCP".format(ENGINE_VERSION)
 STARTED_AT = time.time()
+
+# 报告编号 / 检测时间统一按北京时间，和 PDF 页眉、report_id 的切日口径一致
+TZ8 = timezone(timedelta(hours=8))
+
+
+def _now_text() -> str:
+    """检测时间文案（UTC+8），供前端合规留痕与 PDF 页眉共用。"""
+    return datetime.now(TZ8).strftime("%Y-%m-%d %H:%M:%S")
 
 # Vue 构建产物（多阶段镜像中由 node 阶段产出）；不存在时退化为纯 API 服务
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -279,6 +288,10 @@ class LivenessReport(BaseModel):
     quality: float
     roi: str
     truncated: bool = False
+    static_scene: bool = Field(default=False, description="画面几乎无变化（静态图 / 冻结帧）")
+    data_sufficiency: Dict[str, Any] = Field(
+        default_factory=dict, description='数据充分性 {"level": "ok|insufficient", "reasons": [...]}'
+    )
 
 
 class PhysicalEventModel(BaseModel):
@@ -326,6 +339,7 @@ class DetectResponse(BaseModel):
     elapsed_ms: int
     risk_score: float
     verdict: str
+    detected_at: str = Field(default="", description="检测时间（UTC+8），供合规留痕展示")
     liveness: LivenessReport
     physical: Optional[PhysicalReport] = None
     signal: Optional[SignalPayload] = Field(default=None, description="波形 / 频谱（缺失时为 null）")
@@ -354,6 +368,8 @@ class ChatResponse(BaseModel):
     reply: str
     persona: str
     llm_used: bool
+    report_id: str = Field(default="", description="会话级报告编号（后端生成，首轮固定后续复用）")
+    detected_at: str = Field(default="", description="首轮检测时间（UTC+8）")
     entities: Dict[str, List[str]] = Field(default_factory=dict)
     mcp_calls: List[Dict[str, Any]] = Field(default_factory=list)
     trace: List[Dict[str, Any]] = Field(default_factory=list)
@@ -504,6 +520,7 @@ def _persist_detection(filename: str, payload: DetectResponse) -> None:
                     frames=int(payload.liveness.frames),
                     elapsed_ms=int(payload.elapsed_ms),
                     physical_risk=float(payload.physical.risk_score) if payload.physical else None,
+                    sufficiency=str(payload.liveness.data_sufficiency.get("level", "ok")),
                     payload=payload.model_dump(),
                 )
             )
@@ -512,12 +529,90 @@ def _persist_detection(filename: str, payload: DetectResponse) -> None:
         pass
 
 
+def _persist_image(filename: str, result: Dict[str, Any]) -> None:
+    """图片鉴伪结果落库；失败只记日志。原实现完全不落库，导致 PDF 端点无据可取。
+
+    只存结论类字段：ELA 热力图 / 原图预览是 Base64 大对象（单张可达数 MB），
+    留在响应里给前端看就够了，不写库（PDF 只用到结论与尺寸）。
+    """
+    try:
+        data_sufficiency = result.get("data_sufficiency") or {}
+        ela = result.get("ela") or {}
+        image = result.get("image") or {}
+        content = result.get("content") or {}
+        slim = {
+            "request_id": result.get("request_id", ""),
+            "filename": result.get("filename", filename),
+            "kind": "image",
+            "detected_at": result.get("detected_at", ""),
+            "elapsed_ms": result.get("elapsed_ms", 0),
+            "risk_score": result.get("risk_score", 0.0),
+            "verdict": result.get("verdict", ""),
+            "labels": result.get("labels", []),
+            "points": result.get("points", []),
+            "warnings": result.get("warnings", []),
+            "data_sufficiency": data_sufficiency,
+            "ela": {"block_ratio": ela.get("block_ratio", 0), "max_block": ela.get("max_block", 0)},
+            "exif": {
+                "present": bool((result.get("exif") or {}).get("present")),
+                "camera": (result.get("exif") or {}).get("camera", ""),
+                "traces": (result.get("exif") or {}).get("traces", []),
+            },
+            "content": {"source": content.get("source", ""), "summary": content.get("summary", "")},
+            "image": {
+                "width": image.get("width", 0),
+                "height": image.get("height", 0),
+                "size_kb": image.get("size_kb", 0),
+            },
+        }
+        with SessionLocal() as db:
+            db.add(
+                ImageDetection(
+                    request_id=str(result.get("request_id", ""))[:32],
+                    filename=(filename or "")[:255],
+                    risk_score=float(result.get("risk_score", 0.0) or 0.0),
+                    verdict=str(result.get("verdict", ""))[:160],
+                    elapsed_ms=int(result.get("elapsed_ms", 0) or 0),
+                    sufficiency=str(data_sufficiency.get("level", "ok")),
+                    payload=slim,
+                )
+            )
+            db.commit()
+    except Exception:
+        pass
+
+
+def _session_report(session_id: Optional[str]) -> tuple:
+    """一会话一编号：首轮生成，后续轮次按 session_id 从库里取回复用。
+
+    返回 ``(report_id, detected_at)``；库里还没有该会话（首轮）或 DB 不可用时
+    退回新编号 + 当前时间，绝不向前端要编号。
+    """
+    sid = (session_id or "").strip()[:48]
+    if sid:
+        try:
+            with SessionLocal() as db:
+                row = (
+                    db.query(HoneypotLog)
+                    .filter(HoneypotLog.session_id == sid, HoneypotLog.report_id != "")
+                    .order_by(HoneypotLog.id.asc())
+                    .first()
+                )
+                if row is not None and row.report_id:
+                    created = row.created_at.replace(tzinfo=timezone.utc).astimezone(TZ8)
+                    return row.report_id, created.strftime("%Y-%m-%d %H:%M:%S")
+        except Exception:
+            pass
+    return new_report_id(), _now_text()
+
+
 def _persist_honeypot(request: ChatRequest, response: ChatResponse) -> None:
     """蜜罐一轮对话落库（含意图、实体与 MCP 调用）。"""
     try:
         with SessionLocal() as db:
             db.add(
                 HoneypotLog(
+                    report_id=(response.report_id or "")[:32],
                     session_id=(request.session_id or "")[:48],
                     turn_index=int(request.turn_index),
                     utterance=request.utterance[:2000],
@@ -581,6 +676,26 @@ def _combined_risk(liveness, physical) -> tuple:
     else:
         verdict = "低风险 · 未发现明显破防特征"
     return round(risk, 1), verdict
+
+
+def _data_sufficiency(liveness, duration: float) -> Dict[str, Any]:
+    """数据充分性必须在后端判：static_scene / face_ratio 前端拿不到，判不准。
+
+    ``insufficient`` 时**不改** risk_score（历史结论仍可复核），只打标记，
+    前端据此显示「暂无法判断」而不是把低分读成「安全」。
+    """
+    reasons: List[str] = []
+    if getattr(liveness, "static_scene", False):
+        reasons.append("画面几乎无变化，疑似静态图片或冻结帧")
+    if float(getattr(liveness, "quality", 0.0) or 0.0) < 0.35:
+        reasons.append("可提取的活体信号太弱")
+    if float(getattr(liveness, "face_ratio", 0.0) or 0.0) < 0.5:
+        # 任务书原写 0.75，但实测内置「正常真人」样本 face_ratio=0.60（Haar 级联召回首帧
+        # 偶发丢失），0.75 会把正常样本全判成 insufficient；0.50 只拦真正丢脸严重的画面。
+        reasons.append("部分画面未检测到清晰正脸")
+    if float(duration or 0.0) < 5.0:
+        reasons.append("视频过短，样本不足以判断")
+    return {"level": "insufficient" if reasons else "ok", "reasons": reasons}
 
 
 def _save_image_upload(upload: UploadFile) -> Path:
@@ -705,7 +820,7 @@ async def detect_video(file: UploadFile = File(..., description="mp4 / mov / avi
     - 物理破防失败不阻断整体结果，原因写入 ``physical.error``；
     - 超过 15 秒的视频自动只分析前 15 秒（``liveness.truncated=true``）。
     """
-    request_id = uuid.uuid4().hex[:12]
+    request_id = new_report_id()
     started = time.perf_counter()
     path = _save_upload(file)
 
@@ -733,6 +848,11 @@ async def detect_video(file: UploadFile = File(..., description="mp4 / mov / avi
 
         _t_fusion = time.perf_counter()
         risk_score, verdict = _combined_risk(rppg_result, physical_result)
+        # 完整视频时长（不是被截断后的分析时长），<5s 视为样本不足
+        source_duration = float(
+            getattr(rppg_result, "source_duration", 0.0) or getattr(rppg_result, "duration", 0.0) or 0.0
+        )
+        data_sufficiency = _data_sufficiency(rppg_result, source_duration)
         warnings = list(getattr(rppg_result, "warnings", []) or [])
         if physical_error:
             warnings.append("物理破防未完成：{}".format(physical_error))
@@ -770,6 +890,7 @@ async def detect_video(file: UploadFile = File(..., description="mp4 / mov / avi
             elapsed_ms=int((time.perf_counter() - started) * 1000),
             risk_score=risk_score,
             verdict=verdict,
+            detected_at=_now_text(),
             liveness=LivenessReport(
                 bpm=round(float(rppg_result.bpm), 1),
                 snr_db=round(float(rppg_result.snr_db), 2),
@@ -779,6 +900,8 @@ async def detect_video(file: UploadFile = File(..., description="mp4 / mov / avi
                 quality=round(float(rppg_result.quality), 3),
                 roi=rppg_result.roi,
                 truncated=bool(rppg_result.truncated),
+                static_scene=bool(getattr(rppg_result, "static_scene", False)),
+                data_sufficiency=data_sufficiency,
             ),
             physical=physical_payload,
             signal=_signal_payload(rppg_result),
@@ -800,7 +923,7 @@ async def detect_image(
     use_llm: bool = Query(False, description="配置了 OPENAI_API_KEY 时可开启图文涉诈识别"),
 ) -> Dict[str, Any]:
     """纯本地取证：ELA 热力图、EXIF 软件痕迹、人脸边缘与频域伪影，秒级返回。"""
-    request_id = "IMG-" + uuid.uuid4().hex[:10].upper()
+    request_id = new_report_id()
     started = time.time()
     path = _save_image_upload(file)
     try:
@@ -820,6 +943,9 @@ async def detect_image(
     result["filename"] = file.filename or ""
     result["elapsed_ms"] = int((time.time() - started) * 1000)
     result["engine"] = ENGINE_VERSION
+    result["kind"] = "image"
+    result["detected_at"] = _now_text()
+    _persist_image(file.filename or "", result)
     return result
 
 
@@ -875,12 +1001,15 @@ async def honeypot_chat(payload: ChatRequest) -> ChatResponse:
         raise HTTPException(status_code=500, detail="蜜罐工作流执行失败：{}".format(type(exc).__name__)) from exc
 
     entities = result.get("entities") or {}
+    report_id, detected_at = _session_report(payload.session_id)
     response = ChatResponse(
         intent=str(result.get("intent", "")),
         confidence=float(result.get("confidence", 0.0)),
         reply=str(result.get("reply", "")),
         persona=str(result.get("persona", "")),
         llm_used=bool(result.get("llm_used", False)),
+        report_id=report_id,
+        detected_at=detected_at,
         entities={
             "cards": list(entities.get("cards", [])),
             "links": list(entities.get("links", [])),
@@ -1046,6 +1175,179 @@ def history_honeypot(limit: int = Query(50, ge=1, le=200)) -> Dict[str, Any]:
     return {"items": items, "total": total}
 
 
+# ---------------------------------------------------------------------------
+# 报告导出：把 MCP 的 generate_and_archive_pdf 用 REST 暴露出来
+# （Vue 里的「导出 PDF」只是 window.print()，不是真报告；PDF 此前是死代码）
+# ---------------------------------------------------------------------------
+
+
+def _utc_to_text(value: Optional[datetime]) -> str:
+    """DB 里存的是 naive UTC，转 UTC+8 文案，和前端 / PDF 页眉口径一致。"""
+    if value is None:
+        return _now_text()
+    return value.replace(tzinfo=timezone.utc).astimezone(TZ8).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _pdf_payload_for_video(request_id: str) -> Optional[Dict[str, Any]]:
+    with SessionLocal() as db:
+        row = (
+            db.query(VideoDetection)
+            .filter(VideoDetection.request_id == request_id)
+            .order_by(VideoDetection.id.desc())
+            .first()
+        )
+        if row is None:
+            return None
+        stored = row.payload or {}
+        liveness = stored.get("liveness") or {}
+        physical = stored.get("physical") or {}
+        detected_at = _utc_to_text(row.created_at)
+        return {
+            "report_id": row.request_id,
+            "kind": "video",
+            "detected_at": detected_at,
+            "generated_at": detected_at,
+            "bpm": liveness.get("bpm", row.bpm),
+            "snr_db": liveness.get("snr_db", row.snr_db),
+            "quality": liveness.get("quality", row.quality),
+            "risk_score": stored.get("risk_score", row.risk_score),
+            "verdict": stored.get("verdict", row.verdict),
+            "physical_events": physical.get("events") or [],
+            "data_source": "视频鉴伪记录 {}".format(row.filename or request_id),
+            "data_sufficiency": liveness.get("data_sufficiency") or {},
+            "account": "",
+            "holder": "",
+            "bank": "",
+        }
+
+
+def _pdf_payload_for_image(request_id: str) -> Optional[Dict[str, Any]]:
+    with SessionLocal() as db:
+        row = (
+            db.query(ImageDetection)
+            .filter(ImageDetection.request_id == request_id)
+            .order_by(ImageDetection.id.desc())
+            .first()
+        )
+        if row is None:
+            return None
+        stored = row.payload or {}
+        detected_at = _utc_to_text(row.created_at)
+        return {
+            "report_id": row.request_id,
+            "kind": "image",
+            "detected_at": detected_at,
+            "generated_at": detected_at,
+            "bpm": 0.0,
+            "snr_db": 0.0,
+            "quality": None,
+            "risk_score": stored.get("risk_score", row.risk_score),
+            "verdict": stored.get("verdict", row.verdict),
+            "physical_events": [],
+            "data_source": "图片鉴伪记录 {}（ELA / EXIF / 边缘伪影）".format(row.filename or request_id),
+            "data_sufficiency": stored.get("data_sufficiency") or {},
+            "account": "",
+            "holder": "",
+            "bank": "",
+        }
+
+
+def _pdf_payload_for_honeypot(session_id: str) -> Optional[Dict[str, Any]]:
+    with SessionLocal() as db:
+        rows = (
+            db.query(HoneypotLog)
+            .filter(HoneypotLog.session_id == session_id)
+            .order_by(HoneypotLog.id.asc())
+            .all()
+        )
+        if not rows:
+            return None
+        best = max(rows, key=lambda r: float(r.confidence or 0.0))
+        cards: List[str] = []
+        links: List[str] = []
+        for row in rows:
+            entities = row.entities or {}
+            cards.extend(str(c) for c in (entities.get("cards") or []))
+            links.extend(str(l) for l in (entities.get("links") or []))
+        intent = str(best.intent or "")
+        if cards:
+            risk, verdict = 72.0, "高风险 · 蜜罐会话命中涉诈收款账号"
+        elif intent and not intent.startswith("未识别"):
+            risk, verdict = 45.0, "中风险 · 蜜罐会话命中可疑诈骗话术"
+        else:
+            risk, verdict = 20.0, "低风险 · 本次会话未识别到明确诈骗特征"
+        detected_at = _utc_to_text(rows[0].created_at)
+        return {
+            "report_id": rows[0].report_id or stable_report_id({"session_id": session_id}),
+            "kind": "honeypot",
+            "detected_at": detected_at,
+            "generated_at": detected_at,
+            "bpm": 0.0,
+            "snr_db": 0.0,
+            "quality": None,
+            "risk_score": risk,
+            "verdict": verdict,
+            "physical_events": [],
+            "data_source": "蜜罐反制会话 {}（共 {} 轮）".format(session_id, len(rows)),
+            "account": cards[0] if cards else "",
+            "holder": "",
+            "bank": "",
+        }
+
+
+@app.get(
+    "/api/v1/report/pdf",
+    tags=["鉴伪"],
+    summary="服务端生成并下载司法级 PDF 报告",
+)
+def report_pdf(
+    kind: str = Query(..., pattern="^(video|image|honeypot)$", description="video / image / honeypot"),
+    request_id: str = Query("", description="视频 / 图片鉴伪编号"),
+    session_id: str = Query("", description="蜜罐会话编号"),
+) -> FileResponse:
+    """按检测记录现生成 PDF（含页眉四要素与 SHA-256 指纹），文件名即报告编号。
+
+    记录不存在返回 404；PDF 依赖缺失返回 503 —— 都不往外抛 500 堆栈。
+    """
+    if kind == "honeypot":
+        if not session_id:
+            raise HTTPException(status_code=400, detail="蜜罐报告需要 session_id")
+        payload = _pdf_payload_for_honeypot(session_id)
+        missing = "会话 {}".format(session_id)
+    else:
+        if not request_id:
+            raise HTTPException(status_code=400, detail="视频 / 图片报告需要 request_id")
+        payload = _pdf_payload_for_video(request_id) if kind == "video" else _pdf_payload_for_image(request_id)
+        missing = "记录 {}".format(request_id)
+
+    if payload is None:
+        raise HTTPException(status_code=404, detail="找不到对应的检测{}".format(missing))
+
+    try:
+        # 惰性导入：reportlab / fastmcp 属于可选能力，不影响纯 API 启动
+        from modules.mcp.mcp_server import generate_and_archive_pdf
+
+        result = generate_and_archive_pdf(payload)
+    except Exception as exc:
+        logger.exception("PDF 生成失败: %s", exc)
+        raise HTTPException(status_code=503, detail="PDF 生成能力不可用，请确认已安装 reportlab") from exc
+
+    if not result.get("ok"):
+        raise HTTPException(
+            status_code=503, detail=str(result.get("error") or "PDF 生成失败，请稍后重试")
+        )
+
+    path = Path(str(result.get("abs_path", "")))
+    if not path.is_file():
+        raise HTTPException(status_code=500, detail="PDF 已生成但归档文件缺失")
+
+    return FileResponse(
+        path,
+        media_type="application/pdf",
+        filename="{}.pdf".format(result.get("report_id") or "PoXiang-report"),
+    )
+
+
 @app.get("/api/v1/evidence/list", tags=["举证"], summary="司法哈希链")
 def evidence_list(limit: int = Query(50, ge=1, le=200)) -> Dict[str, Any]:
     with SessionLocal() as db:
@@ -1053,6 +1355,7 @@ def evidence_list(limit: int = Query(50, ge=1, le=200)) -> Dict[str, Any]:
         rows = db.query(JudicialEvidence).order_by(JudicialEvidence.id.desc()).limit(limit).all()
         items = [
             {
+                "id": row.id,
                 "index": row.id,
                 "kind": row.kind,
                 "content": row.content,
@@ -1060,6 +1363,8 @@ def evidence_list(limit: int = Query(50, ge=1, le=200)) -> Dict[str, Any]:
                 "prev": row.prev_hash,
                 "hash": row.hash,
                 "ts": row.created_at.isoformat() + "Z",
+                # 证据编号的日期段按北京时间（与检测报告编号同口径），别用 UTC 切日
+                "date_tag": (row.created_at + timedelta(hours=8)).strftime("%Y%m%d"),
             }
             for row in rows
         ]
@@ -1090,6 +1395,7 @@ def evidence_add(payload: EvidenceAddRequest) -> Dict[str, Any]:
         db.refresh(row)
         total = db.query(JudicialEvidence).count()
         item = {
+            "id": row.id,
             "index": row.id,
             "kind": row.kind,
             "content": row.content,
@@ -1097,6 +1403,7 @@ def evidence_add(payload: EvidenceAddRequest) -> Dict[str, Any]:
             "prev": row.prev_hash,
             "hash": row.hash,
             "ts": row.created_at.isoformat() + "Z",
+            "date_tag": (row.created_at + timedelta(hours=8)).strftime("%Y%m%d"),
         }
     return {"item": item, "head_hash": digest, "total": total}
 

@@ -156,10 +156,53 @@ function exportReport() {
 
 const visible = computed(() => (showAll.value ? blocks.value : blocks.value.slice(0, 8)));
 
+/**
+ * 证据链编号：`PX-{创建日期 YYYYMMDD}-{数据库自增 id，6 位补零}`，例如 PX-20261210-000042。
+ *
+ * 与检测报告编号（`PX-YYYYMMDD-XXXXXX`，6 位大写十六进制）长得像但**用途不同**：
+ * - 检测报告编号 = 一次鉴伪 / 一次蜜罐会话的编号，随机或 payload 哈希后缀；
+ * - 证据链编号     = `judicial_evidences` 表的持久自增主键，天然幂等（行 id 不变编号就不漂）。
+ *   因此这里刻意用十进制补零而不是随机 hex，也不是同一个生成器。
+ * 拿不到后端返回的 id 或创建日期时显示「—」，绝不前端造号。
+ */
+function evidenceIdOf(block) {
+  const id = block?.id ?? block?.index;
+  const stamp = block?.date_tag || beijingDateTag(block?.ts);
+  if (id === undefined || id === null || id === "" || !/^\d{8}$/.test(stamp)) return "—";
+  return `PX-${stamp}-${String(id).padStart(6, "0")}`;
+}
+
+/** 后端没给 date_tag 时，把 UTC 时间戳折算成北京日期段（与检测报告编号同口径） */
+function beijingDateTag(iso) {
+  const when = new Date(iso);
+  if (Number.isNaN(when.getTime())) return "";
+  const text = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Shanghai" }).format(when);
+  return text.replace(/-/g, "");
+}
+
+/** 列表里展示北京时间，避免出现「编号是 12-10、时间却显示 12-09」的割裂感 */
+function beijingTime(iso) {
+  const when = new Date(iso);
+  if (Number.isNaN(when.getTime())) return "—";
+  return new Intl.DateTimeFormat("zh-CN", {
+    timeZone: "Asia/Shanghai",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: false
+  }).format(when);
+}
+
+// 报告编号取「最新一块证据」的编号（列表按 id 倒序）；没有证据时显示「—」
+const evidenceReportId = computed(() => (blocks.value.length ? evidenceIdOf(blocks.value[0]) : "—"));
+
 const reportSections = computed(() => {
   const lines = blocks.value
     .slice(0, 6)
-    .map((b) => `#${String(b.index).padStart(3, "0")} ${b.kind} · ${b.ts.slice(0, 19)} · ${b.content}`);
+    .map((b) => `${evidenceIdOf(b)} ${b.kind} · ${beijingTime(b.ts)} · ${b.content}`);
   return [
     { title: "证据链概览", lines: [`共 ${total.value} 块证据，算法 SHA-256，链头 ${headHash.value}`] },
     { title: "最近固化的证据", lines: lines.length ? lines : ["暂无证据"] },
@@ -263,9 +306,9 @@ onActivated(load);
       <div v-else class="log" style="max-height: 520px">
         <div v-for="b in visible" :key="b.index" style="padding: 8px 0; border-bottom: 1px dashed var(--border)">
           <div>
-            <span class="t">#{{ String(b.index).padStart(3, "0") }}</span>
+            <span class="t">{{ evidenceIdOf(b) }}</span>
             <span class="tag ok" style="margin-left: 8px">{{ b.kind }}</span>
-            <span class="dim" style="margin-left: 8px">{{ b.ts.slice(0, 19).replace("T", " ") }}</span>
+            <span class="dim" style="margin-left: 8px">{{ beijingTime(b.ts) }}</span>
           </div>
           <div style="color: #c7d2e4; margin: 4px 0">{{ b.content }}</div>
           <div class="mono">prev {{ b.prev }}</div>
@@ -280,7 +323,7 @@ onActivated(load);
     title="司法举证完整取证报告"
     :sections="reportSections"
     :hash="headHash"
-    :meta="{ reportId: `EVID-${total}` }"
+    :meta="{ reportId: evidenceReportId }"
     @close="reportOpen = false"
   />
 </template>
