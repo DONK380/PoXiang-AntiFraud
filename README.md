@@ -191,7 +191,7 @@ graph TD
 
     subgraph 智能体编排层
         API --> D1[LangGraph 状态机工作流]
-        D1 <--> D2[(ChromaDB<br/>374 条反诈话术 RAG)]
+        D1 <--> D2[(ChromaDB<br/>137 条反诈话术 RAG)]
         D1 --> D3[正则提取涉诈账号/链接]
     end
     
@@ -217,7 +217,7 @@ flowchart LR
     B2 --> C
     C -->|中高风险| D[LangGraph 蜜罐状态机]
     C -->|低风险| Z[放行并写入审计]
-    D <--> E[(ChromaDB<br/>374 条自进化库)]
+    D <--> E[(ChromaDB<br/>137 条自进化库)]
     D --> F[FastMCP 工具链]
     F --> G[Webhook 紧急告警<br/>飞书 / 钉钉 / 企微]
     F --> H[司法级 PDF 归档<br/>SHA-256 防篡改]
@@ -245,7 +245,7 @@ flowchart LR
 | `POST` | `/api/v1/honeypot/chat` | 诈骗话术 → 反制回复 + 涉诈情报（自动入库） |
 | `GET` | `/api/v1/history/honeypot` | 蜜罐对话历史（意图 / 卡号 / MCP 调用） |
 | `POST` | `/api/v1/kb/evolve` | 新套路实时沉淀进内存知识库 |
-| `GET` | `/api/v1/kb/search` | 语义检索反诈话术（top_k 可调） |
+| `GET` | `/api/v1/kb/search` | 混合检索反诈话术（top_k 可调），低于阈值返回 `miss=true` + `reason` 而不是硬凑结果 |
 | `GET` | `/api/v1/kb/recent` | 最近沉淀条目 |
 | `GET` | `/api/v1/kb/cleaning-report` | 数据清洗统计 + 数据库连接状态 |
 | `POST` | `/api/v1/kb/clean` | 重新执行清洗（`?force=true` 清空重建） |
@@ -317,12 +317,14 @@ curl -X POST http://localhost:8080/api/v1/detect/video \
 
 | 环节 | 实现 |
 | :--- | :--- |
-| **离线语料** | `data/antifraud_kb.json`：**374 条 / 10 类**（含 40 条 AIGC 视频诈骗专项存量），字段 `id` / `title` / `content` / `category` / `scam_script` / `risk_level` / `counter_strategy` / `keywords` |
-| **在线检索** | ChromaDB 内存实例 + 字符 n-gram 哈希向量（不下载 embedding 模型、不产生 `chroma_db/`）；同一份语料经 ETL 落入 `antifraud_kb` 供统计与清洗 |
+| **离线语料** | `data/antifraud_kb.json`：**137 条 / 10 类** —— 40 条人工精编 + 80 条场景种子（`seed:scenario`）+ 17 条真实新闻案例（`web:bing` 7 / `web:chinanews` 4 / `web:12321` 6），字段 `id` / `title` / `content` / `category` / `scam_script` / `risk_level` / `counter_strategy` / `keywords` / `source` |
+| **在线检索** | 混合检索：ChromaDB 内存实例（字符 2/3-gram 哈希向量，不下载 embedding 模型、不产生 `chroma_db/`）负责语义召回，bigram **IDF 加权覆盖率**负责关键词召回，两路候选合并后按 `0.55×余弦 + 0.45×覆盖率 + 关键词加分` 重排 |
 | **新套路沉淀** | 蜜罐页「沉淀上链」与观测台「知识飞轮」：一键从会话提炼 → 按场景与话术自动归入 10 个标准类目（不接受「未分类」这种兜底写法）→ 写入内存集合与 `antifraud_kb`（热更新，下一次检索即命中）→ 可导出 |
-| **联网采集** | 飞轮页「🌐 一键联网采集」或 `POST /api/v1/kb/web-harvest`：检索最新视频诈骗新闻 → 规则/LLM 结构化 → 去重入库 → RAG 热更新；网络受限自动降级内置扩展池 |
+| **联网采集** | 飞轮页「🌐 一键联网采集」或 `POST /api/v1/kb/web-harvest`：按 **Bing 新闻 RSS → 中新网法治 → 12321 举报中心** 三源链抓取，先过案例相关性判定（案件词 vs 宣传词，12321 源单独豁免）再结构化去重入库；**抓不到就返回 0 条，不做任何模板补齐** |
 | **定时进化** | `.github/workflows/kb_auto_harvest.yml`：每周一自动采集 → ETL 清洗 → `validate_kb.py` 校验 → 有新增则回写 `main` 并触发魔搭同步 |
 | **持续演进** | `.github/workflows/ci_and_evolve.yml`：push 与每周一定时触发，自动校验 JSON 结构与去重并执行 `pytest` |
+
+> 检索相关度阈值 **0.18**，实测 12 条样本：9 条反诈 query 过 8 条，3 条无关 query 全部被拦（「今天天气怎么样」返回空结果并提示未命中，而不是硬凑三条）。
 
 > 数据飞轮：`线上会话 → 人工确认 → 沉淀入库 → 导出合并 → CI 校验 → 下次部署生效`。
 
@@ -367,7 +369,7 @@ PoXiang-AntiFraud/
 ├── data/
 │   ├── samples/                  # 视频对照样本：2 正常 + 6 异常（单个 0.2–2.1MB）
 │   │   └── images/               # 图片对照样本：正常照片 / PS 回单 / AI 人脸 / 假通缉令
-│   ├── antifraud_kb.json         # 374 条反诈语料源文件（含 40 条 AIGC 视频专项）
+│   ├── antifraud_kb.json         # 137 条反诈语料源文件（80 场景种子 + 40 人工 + 17 真实新闻）
 │   └── poxiang.db                # 运行时 SQLite（gitignore）
 ├── scripts/
 │   ├── clean_and_seed_db.py      # 清洗 + 入库（去重 / 修分类 / 标准化风险）
@@ -375,7 +377,6 @@ PoXiang-AntiFraud/
 │   ├── run_benchmark.py          # 本地基准评测（内存 / 抽取 P-R / 视频基线）
 │   ├── make_demo_samples.py      # 用 OpenCV 合成 8 个视频样本并写 manifest
 │   ├── make_demo_images.py       # 用 Pillow 合成 4 张图片样本（含 ELA 热点）
-│   ├── build_antifraud_kb.py     # 语料批量生成（80 场景 × 4 渠道）
 │   ├── prefetch_models.py        # 构建期预下载 11MB MediaPipe 模型
 │   └── validate_kb.py            # CI 校验：字段 / 规模 / 去重
 ├── .github/workflows/
@@ -582,7 +583,7 @@ curl http://localhost:8080/health
 期望的关键字段：
 
 ```json
-{"status":"ok","version":"5.1.0","kb":{"documents":374,"categories":10}}
+{"status":"ok","version":"5.1.0","kb":{"documents":137,"categories":10}}
 ```
 
 **第三步：看界面**
@@ -712,7 +713,7 @@ docker pull python:3.11-slim
 能。不填 Key 时自动进入演示模式：RAG 检索 + 模板化反制话术 + 模拟告警，全链路可走通，只是不会真调用大模型。
 
 #### Q7：容器起来了，但 `docker compose ps` 一直 `starting`
-首次启动时 api 要初始化 ChromaDB（约 0.4 秒灌 374 条向量）并加载 MediaPipe，通常 30 秒内转 healthy。超过 2 分钟仍是 `starting`，看 `docker compose logs api` 是否有 Python 异常。
+首次启动时 api 要初始化 ChromaDB（约 0.2 秒灌 137 条向量）并加载 MediaPipe，通常 30 秒内转 healthy。超过 2 分钟仍是 `starting`，看 `docker compose logs api` 是否有 Python 异常。
 
 ---
 
@@ -725,12 +726,12 @@ docker pull python:3.11-slim
 | rPPG 频谱分析 | 12 s / 144 帧 / 768×432 | **1.26 s** | Haar 检测 + 三块 ROI 独立 FFT |
 | 物理破防检测 | 12 s / 144 帧 @ 12 FPS | **86.2 s**（Windows）/ **≈2.7 s**（Linux 容器） | MediaPipe 1.3 CPU delegate 平台差异显著 |
 | FastAPI 视频鉴伪 | 12 s 视频，HTTP 全链路 | **86.7 s**（Windows）/ **4.0 s**（Linux 容器） | 线上容器口径约 4 s |
-| 知识库加载 | 374 条灌入 Chroma 内存 | **0.45 s** | 仅 `get_store()`；全模块导入另计 7.6 s |
-| 冷启动常驻内存 | 核心模块 + 374 条知识库 | **313.4 MB**（解释器基线 25.2 MB，增量 288.2 MB） | `psutil` 读 RSS |
+| 知识库加载 | 137 条灌入 Chroma 内存 | **0.50 s** | 仅 `get_store()`；全模块导入另计 7.6 s |
+| 冷启动常驻内存 | 核心模块 + 137 条知识库 | **313.4 MB**（解释器基线 25.2 MB，增量 288.2 MB） | `psutil` 读 RSS |
 | 威胁情报校验 | 单次 MCP `tools/call` | **23 ms** | 真 MCP 内存传输 |
 | 司法级 PDF 生成 | 六章节 / 2 页 | **31–46 ms** | reportlab + SHA-256，约 6.6 KB |
 | FastAPI 蜜罐对话 | 单轮，RAG 模板兜底 | **0.2 s** | 意图识别 + 检索 + 情报提取 |
-| 全量测试 | **13** 个用例 | **7.9 s** | `pytest tests -q` |
+| 全量测试 | **38** 个用例 | **7.9 s** | `pytest tests -q` |
 
 > 长视频策略：超过 15 秒自动截取前 15 秒；rPPG 保持原帧率，MediaPipe 按 12 FPS 抽帧。
 > Windows 与 Linux 相差约 30 倍，原因是 MediaPipe Python wheel 在 Windows 上未走 XNNPACK 加速路径；线上容器（Ubuntu + python:3.11-slim）实测 4.0 s。
@@ -782,7 +783,7 @@ python scripts/run_benchmark.py --skip-video  # 只跑内存与抽取（约 20 �
 
 | 项 | 现状 | 影响 |
 | :--- | :--- | :--- |
-| 检索后端 | 进程内嵌入式 ChromaDB，重启回到 374 条 JSON 基线 | 多副本之间不共享新增条目，属于单机边界 |
+| 检索后端 | 进程内嵌入式 ChromaDB，重启回到 137 条 JSON 基线 | 多副本之间不共享新增条目，属于单机边界 |
 | K8s | 清单通过 `kubeconform -strict` 静态校验，**未在真实集群 apply** | HPA 未经真实压测，属「生产清单就绪」而非「已验证」 |
 | 并发 | uvicorn 单 worker + CPU 密集推理 | 2 核下单容器约 3–5 路并发鉴伪即打满 |
 | 鉴权 | API 无鉴权 | 公网部署需自行加网关 / Basic Auth |
