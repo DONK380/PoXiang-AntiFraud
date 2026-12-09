@@ -46,7 +46,7 @@ jobs:
           pip install numpy scipy reportlab pillow "opencv-python-headless<5" \
                       chromadb langgraph fastmcp openai requests pytest \
                       fastapi uvicorn python-multipart httpx psutil \
-                      sqlalchemy "psycopg[binary]"
+                      sqlalchemy "psycopg[binary]" feedparser trafilatura
       - name: 运行测试
         run: python -m pytest tests -q
 
