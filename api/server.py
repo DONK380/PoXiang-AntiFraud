@@ -1,4 +1,4 @@
-"""破相 PoXiang · FastAPI 微服务接口层（v5.0）。
+"""破相 PoXiang · FastAPI 微服务接口层（v5.1）。
 
 把核心能力以标准 RESTful API 暴露，供容器 / K8s / 第三方系统调用：
 
@@ -19,6 +19,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -66,6 +67,8 @@ _TMP_DIR = PROJECT_ROOT / "data" / "tmp"
 _TMP_DIR.mkdir(parents=True, exist_ok=True)
 
 FRONTEND_DIST = PROJECT_ROOT / "frontend" / "dist"
+# 知识库 JSON 语料（/kb/entries 的条目清单与计数都以它为准）
+KB_JSON_PATH = PROJECT_ROOT / "data" / "antifraud_kb.json"
 # 演示样本优先取 data/samples（2 正常 + 6 异常的内置对照库），再退化到 assets/demo / test_samples
 _SAMPLE_CANDIDATES = (
     PROJECT_ROOT / "data" / "samples",
@@ -84,6 +87,9 @@ MAX_UPLOAD_BYTES = 500 * 1024 * 1024  # 与 Streamlit 侧 maxUploadSize 保持�
 # 最近一次数据清洗的统计（启动时自动执行，也可由 /api/v1/kb/clean 触发）
 CLEANING_STATE: Dict[str, Any] = {"report": None, "ran_at": None, "error": None}
 
+# 最近一次定时联网采集的结果（由 lifespan 里的后台任务填充，供 /kb/harvest-status 读取）
+_LAST_HARVEST: Dict[str, Any] = {"at": None, "inserted": 0, "chain": []}
+
 
 def _seed_runner():
     """惰性导入清洗脚本；镜像缺文件时返回可读错误，而不是把堆栈抛给调用方。"""
@@ -96,6 +102,72 @@ def _seed_runner():
         raise HTTPException(
             status_code=500, detail="清洗脚本不可用（scripts/ 未打进镜像）：{}".format(exc)
         ) from exc
+
+
+def _harvest_interval_hours() -> float:
+    """自动采集周期（小时），来自 AUTO_HARVEST_INTERVAL_HOURS，非法值回落 6 小时。
+
+    默认值必须与 ``.github/workflows/kb_auto_harvest.yml`` 的 cron（0 */6 * * *）一致。
+    """
+    try:
+        return float(os.getenv("AUTO_HARVEST_INTERVAL_HOURS", "6"))
+    except ValueError:
+        return 6.0
+
+
+def _auto_harvest_enabled() -> bool:
+    """是否启用后台定时采集：pytest 环境一律禁用，周期 <=0 视为关闭。"""
+    if os.getenv("PYTEST_CURRENT_TEST") or "pytest" in sys.modules:
+        return False
+    try:
+        return float(os.getenv("AUTO_HARVEST_INTERVAL_HOURS", "6")) > 0
+    except ValueError:
+        return True  # 环境变量写错时按默认开启，行为与 _harvest_interval_hours 一致
+
+
+def _run_harvest_once() -> Dict[str, Any]:
+    """跑一次真实采集并把结果写进模块级状态；异常由调用方吞掉。"""
+    from scripts.web_harvest_kb import harvest
+
+    result = harvest(write_json=True, write_db=True, refresh_rag=True)
+    _LAST_HARVEST.update(
+        {
+            "at": datetime.now(timezone.utc).isoformat(),
+            "inserted": int(result.get("inserted", 0)),
+            "fetched": int(result.get("fetched", 0)),
+            "queries": list(result.get("queries", []) or []),
+            "chain": list(result.get("chain", []) or []),
+            # Bing 不可用时 keywords_effective=False，前端据此说明「本轮轮询未生效」
+            "keywords_effective": bool(result.get("keywords_effective", False)),
+            "sources": result.get("sources") or {},
+            "error": None,
+        }
+    )
+    return result
+
+
+async def _auto_harvest_loop() -> None:
+    """每 N 小时抓一次真实案例。
+
+    - 不立即执行（等一个周期），避免冷启动多花 5–7 秒；
+    - 阻塞的抓取放 ``asyncio.to_thread``，不占事件循环；
+    - 任何异常只记日志，绝不拖垮服务。
+    """
+    hours = _harvest_interval_hours()
+    if hours <= 0:
+        return
+    while True:
+        await asyncio.sleep(hours * 3600)
+        try:
+            result = await asyncio.to_thread(_run_harvest_once)
+            logger.info(
+                "定时采集完成：inserted=%s fetched=%s queries=%s",
+                result.get("inserted"),
+                result.get("fetched"),
+                result.get("queries"),
+            )
+        except Exception as exc:  # 静默失败，绝不拖垮服务
+            logger.warning("定时采集失败（已忽略）：%s", exc)
 
 
 @asynccontextmanager
@@ -112,7 +184,14 @@ async def lifespan(app: FastAPI):
         CLEANING_STATE.update(
             {"error": "{}: {}".format(type(exc).__name__, exc), "ran_at": time.time()}
         )
+
+    harvest_task = None
+    if _auto_harvest_enabled():
+        harvest_task = asyncio.create_task(_auto_harvest_loop())
+        logger.info("已启用定时联网采集：每 %s 小时一次", _harvest_interval_hours())
     yield
+    if harvest_task is not None:
+        harvest_task.cancel()
 
 app = FastAPI(
     title="破相 PoXiang · 反诈鉴伪微服务",
@@ -1054,6 +1133,72 @@ def kb_web_harvest(payload: WebHarvestRequest) -> Dict[str, Any]:
 
     result["kb"] = _kb_stats().model_dump()
     return result
+
+
+@app.get(
+    "/api/v1/kb/harvest-status",
+    tags=["知识库"],
+    summary="联网采集定时任务状态",
+)
+def kb_harvest_status() -> Dict[str, Any]:
+    """返回后台定时采集的开关、周期与上次运行结果（供「知识飞轮」面板展示）。"""
+    return {
+        "auto_enabled": _auto_harvest_enabled(),
+        "interval_hours": _harvest_interval_hours(),
+        "last": dict(_LAST_HARVEST),
+    }
+
+
+def _kb_json_entries() -> List[Dict[str, Any]]:
+    """直接读 JSON 语料（不读 DB）：DB 与 JSON 曾出现 171 vs 154 的口径漂移，条目清单以 JSON 为准。"""
+    try:
+        payload = json.loads(KB_JSON_PATH.read_text(encoding="utf-8"))
+        return list(payload.get("entries") or [])
+    except Exception:
+        return []
+
+
+def _source_bucket(source: Any) -> str:
+    """来源归桶：web: 前缀 → web；seed* → seed；其余（含空）→ manual。"""
+    value = str(source or "")
+    if value.startswith("web:"):
+        return "web"
+    if value.startswith("seed"):
+        return "seed"
+    return "manual"
+
+
+@app.get(
+    "/api/v1/kb/entries",
+    tags=["知识库"],
+    summary="知识库条目清单（按来源筛选）",
+)
+def kb_entries(
+    source: str = Query("all", pattern="^(all|web|manual|seed)$", description="来源筛选"),
+    limit: int = Query(100, ge=1, le=500, description="最多返回条数"),
+) -> Dict[str, Any]:
+    """返回条目清单与各来源计数；计数从 JSON 实时算，避免和 /health 的规模对不上。"""
+    entries = _kb_json_entries()
+    counts = {"all": len(entries), "web": 0, "manual": 0, "seed": 0}
+    for entry in entries:
+        counts[_source_bucket(entry.get("source"))] += 1
+
+    picked = [
+        entry for entry in entries if source == "all" or _source_bucket(entry.get("source")) == source
+    ]
+    picked.sort(key=lambda entry: str(entry.get("id", "")))
+    items = [
+        {
+            "id": str(entry.get("id", "")),
+            "title": str(entry.get("title") or entry.get("scene", "")),
+            "scene": str(entry.get("scene", "")),
+            "category": str(entry.get("category", "")),
+            "source": str(entry.get("source", "")),
+            "risk_level": str(entry.get("risk_level") or entry.get("risk") or "medium"),
+        }
+        for entry in picked[:limit]
+    ]
+    return {"total": len(entries), "counts": counts, "items": items}
 
 
 @app.get("/api/v1/samples", tags=["鉴伪"], summary="内置对照样本库")

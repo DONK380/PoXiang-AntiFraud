@@ -1,5 +1,5 @@
 # ============================================================
-# 破相 PoXiang · 单机编排（v5.0 · Vue 3 + FastAPI 单容器）
+# 破相 PoXiang · 单机编排（v5.1 · Vue 3 + FastAPI 单容器）
 #   docker compose up -d --build
 #   全栈界面：http://localhost:8080
 #   API 文档：http://localhost:8080/docs

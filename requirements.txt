@@ -10,9 +10,12 @@ openai>=1.30
 requests>=2.31
 pillow>=10.0
 httpx>=0.27
+# 联网采集（scripts/web_harvest_kb.py）：feedparser 解析 RSS，trafilatura 抽正文
+feedparser>=6.0
+trafilatura>=2.0
 pysqlite3-binary; sys_platform == 'linux'
 
-# ---- v5.0 FastAPI 后端网关 ----
+# ---- v5.1 FastAPI 后端网关 ----
 fastapi>=0.115
 uvicorn[standard]>=0.30
 python-multipart>=0.0.9

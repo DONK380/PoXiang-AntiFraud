@@ -73,7 +73,7 @@ class AntifraudKB(Base):
     __tablename__ = "antifraud_kb"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    entry_id: Mapped[str] = mapped_column(String(64), index=True, default="")
+    entry_id: Mapped[str] = mapped_column(String(64), unique=True, index=True, default="")
     scene: Mapped[str] = mapped_column(String(255), default="")
     category: Mapped[str] = mapped_column(String(120), index=True, default="未分类")
     risk_level: Mapped[str] = mapped_column(String(16), default="medium")

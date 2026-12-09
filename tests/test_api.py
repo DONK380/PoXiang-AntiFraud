@@ -1,4 +1,4 @@
-"""破相 PoXiang · FastAPI 接口测试（v5.0）。
+"""破相 PoXiang · FastAPI 接口测试（v5.1）。
 
 用 FastAPI TestClient 直接打接口，不启动 uvicorn、不占端口：
 

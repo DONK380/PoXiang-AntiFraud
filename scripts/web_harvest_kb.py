@@ -3,13 +3,18 @@
 流程：
 1. 抓取：按 ``SOURCE_CHAIN`` 顺序从公开源取**真实**新闻条目
    （Bing 新闻 RSS / 中国新闻网法治 RSS / 12321 举报中心预警）。
+   RSS 统一用 ``feedparser`` 解析（按 XML 声明处理编码，比自写正则稳），
+   命中案例过滤的前几条再用 ``trafilatura`` 抓原文正文替代 200 字摘要。
    每条都带真实链接与来源；一个都没抓到就返回 0 条，绝不用模板补齐。
-2. 结构化：有 OPENAI_API_KEY 且开启 --use-llm 时用大模型提炼；
+2. 关键词轮询：不显式传 query 时从 ``QUERY_POOL`` 取相邻两个关键词，
+   轮次索引持久化到 ``data/harvest_state.json``，反复跑不会一直搜同一个词。
+3. 结构化：有 OPENAI_API_KEY 且开启 --use-llm 时用大模型提炼；
    否则走规则引擎（分类关键词匹配 + 风险判定 + 反制模板）。
-3. 去重入库：复用 content_hash 唯一逻辑写入 JSON 与数据库，并热更新 RAG 内存索引。
+4. 去重入库：复用 content_hash 唯一逻辑写入 JSON 与数据库，并热更新 RAG 内存索引。
 
 CLI：
     python scripts/web_harvest_kb.py --query "AI换脸 视频诈骗" --limit 8 --write-json
+    python scripts/web_harvest_kb.py --limit 10 --write-json     # 走关键词轮询
 """
 
 from __future__ import annotations
@@ -18,33 +23,81 @@ import argparse
 import hashlib
 import html as _html
 import json
+import logging
 import os
 import re
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
-from urllib.parse import parse_qs, urljoin, urlparse
+from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import parse_qs, parse_qsl, urlencode, urljoin, urlparse, urlunparse
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+logger = logging.getLogger(__name__)
+
+try:  # 与 ETL（clean_and_seed_db）共用同一个归一化 + hash 口径
+    from api.kb_hash import content_hash as _kb_content_hash
+except Exception:  # pragma: no cover - 仅当 api 包不可导入时退回本地实现
+    _kb_content_hash = None
+
+try:  # RSS 解析：缺失时降级为「不解析 RSS」，但不能让整个脚本 import 失败
+    import feedparser
+except Exception:  # pragma: no cover - 依赖已写进 requirements.txt
+    feedparser = None
+
+try:  # 正文抽取：fetch_url 内部走 urllib3，不读我们自己的 httpx 代理配置
+    import trafilatura
+except Exception:  # pragma: no cover - 依赖已写进 requirements.txt
+    trafilatura = None
+
 KB_JSON = PROJECT_ROOT / "data" / "antifraud_kb.json"
 DEFAULT_QUERY = "电信网络诈骗 案例 警方"
+
+# 关键词轮询池：泛 query 反复搜同一批结果会导致「新增 0 条」，按轮次换词
+QUERY_POOL = [
+    # 实测 Bing 新闻对「AI换脸 诈骗」返回空 feed，「AI换脸 诈骗 警情」有 11 条
+    "AI换脸 诈骗 警情",
+    "冒充公检法 案例",
+    "刷单返利 警情",
+    "屏幕共享 诈骗",
+    "杀猪盘 案例",
+    "冒充客服 诈骗",
+]
+QUERIES_PER_RUN = 2  # 每轮取相邻两个关键词，兼顾覆盖面与耗时
+
+# 轮次状态（跨进程持久化，供 CLI / CI / 定时任务共用）
+HARVEST_STATE_JSON = PROJECT_ROOT / "data" / "harvest_state.json"
+
+# 正文抓取：只对通过案例过滤的前 N 条抓全文，并给整次 harvest 设总时限
+ARTICLE_MAX_DOCS = 5
+ARTICLE_TIMEOUT_S = 10
+ARTICLE_BUDGET_S = 20.0
+
+# 12321 预警：列表页只有标题，正文必须再打详情页；抽不到正文（【图解】类）就跳过该条
+WARN_12321_BUDGET_S = 20.0
+WARN_12321_MAX_PAGES = 6  # 只翻最前面几篇详情页：列表页条目常有重复/图解稿，全翻太慢
+MIN_BODY_LEN = 100  # 短于这个长度视为「没有正文」，宁可丢弃也不拿标题凑条目
 
 CATEGORY_RULES = [
     ("AI换脸与拟声冒充", ["换脸", "拟声", "AI换脸", "数字人", "合成", "视频会议"]),
     ("屏幕共享与远程控制", ["屏幕共享", "共享屏幕", "远程控制", "会议软件"]),
-    ("冒充公检法", ["公检法", "公安", "警察", "检察院", "法院", "洗钱"]),
+    # 只收骗术表述，不收「公安」这种执法机关称呼：新闻正文里的「公安分局/民警」是破案叙述，
+    # 按全文计数会把「刷单返利/冒充客服」的案子判成冒充公检法。
+    ("冒充公检法", ["公检法", "冒充公安", "自称公安", "警察", "检察院", "法院", "洗钱", "通缉令", "安全账户"]),
     ("冒充老板与财务转账", ["老板", "财务", "CEO", "高管", "货款", "合同"]),
     ("熟人借钱与换号诈骗", ["熟人", "亲友", "子女", "借钱", "换号"]),
     ("杀猪盘与虚假投资", ["投资", "杀猪盘", "理财", "裸聊", "相亲"]),
     ("刷单返利与兼职", ["刷单", "返利", "兼职"]),
-    ("冒充客服退款与理赔", ["客服", "退款", "理赔", "快递"]),
+    # 票务 / 车厂召回类短信都是「冒官方客服」的变体，补进词表否则会被「短信」一词抢到验证码类
+    ("冒充客服退款与理赔", ["客服", "退款", "理赔", "快递", "4S店", "召回", "票务", "抢票", "退票", "航班"]),
     ("验证码与账户盗刷", ["验证码", "盗刷", "短信"]),
     ("贷款征信与校园贷", ["贷款", "征信", "校园贷"]),
 ]
+
+DEFAULT_CATEGORY = "AI换脸与拟声冒充"  # 仅用于 _category_of 的历史默认返回值
 
 COUNTER_TEMPLATES = {
     "AI换脸与拟声冒充": "视频里的人脸与声音都能伪造：挂断后用通讯录原有号码回拨核实，涉及转账一律走书面审批与双人复核。",
@@ -60,6 +113,8 @@ COUNTER_TEMPLATES = {
 }
 
 RISK_HIGH_WORDS = ["转账", "验证码", "安全账户", "保证金", "共享屏幕", "汇款", "垫付"]
+# 只有这些才是「引导受害人操作」的骗术特征词；「转账/汇款」在新闻正文里是案情叙述，不能单独判 high
+RISK_STRONG_WORDS = ("安全账户", "保证金", "共享屏幕")
 
 # ---------------------------------------------------------------------------
 # 抓取层：真实公开源（按顺序尝试，抓不到就 0 条，不做任何模板补齐）
@@ -122,7 +177,15 @@ _USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 )
-_HEADERS = {"User-Agent": _USER_AGENT, "Accept-Language": "zh-CN,zh;q=0.9"}
+# 实测：带 Accept-Language: zh-CN 时 Bing 会改发 HTML 新闻页（0 条）；去掉它才稳定拿到 RSS。
+# Accept 仍然声明偏好 XML，中文站点不受影响。
+_HEADERS = {
+    "User-Agent": _USER_AGENT,
+    "Accept": "application/rss+xml, application/xml;q=0.9, text/html;q=0.8, */*;q=0.7",
+}
+
+# Bing 每次采集的诊断（供 harvest 组装 result["sources"]，也是「轮询是否有效」的唯一证据）
+BING_DIAG: Dict[str, Any] = {"ok": False, "kind": "", "reason": "", "queries": {}}
 
 
 def _proxy() -> Optional[str]:
@@ -193,67 +256,107 @@ def _strip_tags(text: str) -> str:
     return _clean(re.sub(r"<[^>]+>", " ", str(text or "")))
 
 
-def _rss_items(xml: str) -> List[str]:
-    return re.findall(r"<item[^>]*>([\s\S]*?)</item>", xml, re.I)
+def _real_url(link: str) -> str:
+    """把 Bing 的 ``apiclick.aspx?...&url=<encoded>`` 跳转链还原成目标站点地址。
 
-
-def _rss_tag(raw: str, tag: str) -> str:
-    match = re.search(r"<{}[^>]*>(.*?)</{}>".format(tag, tag), raw, re.S | re.I)
-    if not match:
+    feedparser 已经解过 ``&amp;`` 实体，这里只处理 query 参数；
+    非跳转链（中新网 / 12321 的直链）原样返回。
+    """
+    link = str(link or "").strip()
+    if not link:
         return ""
-    return _strip_tags(_html.unescape(match.group(1)))
-
-
-def _rss_raw_tag(raw: str, tag: str) -> str:
-    """取标签原始文本（不剥标签），用于需要保留 URL 的场景。"""
-    match = re.search(r"<{}[^>]*>(.*?)</{}>".format(tag, tag), raw, re.S | re.I)
-    return _html.unescape(match.group(1).strip()) if match else ""
-
-
-def search_bing_news(query: str, limit: int = 8) -> Optional[List[Dict[str, str]]]:
-    """Bing 新闻 RSS：主源。返回真实条目，失败或无结果返回 None。"""
     try:
-        resp = _get(BING_NEWS, {"q": query, "format": "rss"})
+        parsed = parse_qs(urlparse(link).query)
+        real = (parsed.get("url") or [""])[0]
+        return real or link
     except Exception:
-        return None
-    if resp.status_code != 200:
-        return None
-    xml = _decode(resp)
+        return link
 
+
+def _parse_feed(raw_bytes: bytes, source: str = "") -> List[Dict[str, str]]:
+    """用 feedparser 解析 RSS/Atom 原始字节，返回统一结构的条目。
+
+    ``feedparser.parse`` 直接吃 bytes：它按 XML 声明的 encoding 解码，
+    比我们自己猜 header / meta charset 更准（老站点 gb2312 也不会乱码）。
+    ``source`` 由调用方填（web:bing / web:chinanews），12321 是 HTML 页不走这里。
+    """
+    if feedparser is None:  # 依赖缺失时宁可不解析，也不抛异常
+        return []
+    feed = feedparser.parse(raw_bytes)
     docs: List[Dict[str, str]] = []
-    for raw in _rss_items(xml):
-        title = _rss_tag(raw, "title")
-        body = _rss_tag(raw, "description") or _rss_tag(raw, "News:Description")
+    for entry in getattr(feed, "entries", []) or []:
+        title = _clean(entry.get("title", ""))
         if not title:
             continue
-        text = title + " " + body
-        if any(word in text for word in BLACKLIST):
-            continue
-        # 解出 apiclick 里的真实地址：先去 &amp; 实体，再取 url 参数
-        link_raw = _rss_raw_tag(raw, "link")
-        url = link_raw
-        try:
-            parsed = parse_qs(urlparse(link_raw).query)
-            real = (parsed.get("url") or [""])[0]
-            if real:
-                url = real
-        except Exception:
-            pass
-        published = _rss_tag(raw, "pubDate")
-        source_name = _rss_tag(raw, "News:Source") or "Bing新闻"
+        summary = entry.get("summary", "") or ""
+        if not summary:
+            # 部分源的描述放在 <content:encoded> 里，feedparser 解析成 content 列表
+            blocks = entry.get("content") or []
+            if isinstance(blocks, list) and blocks:
+                summary = (blocks[0] or {}).get("value", "") if isinstance(blocks[0], dict) else ""
+        body = _clean(_strip_tags(summary)) or title
         docs.append(
             {
                 "title": title[:120],
-                "body": (body or title)[:400],
-                "source": "web:bing",
-                "url": url,
-                "published": published,
-                "publisher": source_name,
+                "body": body[:300],
+                "url": _real_url(entry.get("link", "")),
+                "published": _clean(entry.get("published", "") or entry.get("updated", "")),
+                "source": source,
             }
         )
+    return docs
+
+
+def _looks_like_feed(raw: bytes) -> bool:
+    """判断响应是不是 RSS/Atom，而不是被重定向成 HTML 新闻页。"""
+    head = (raw or b"")[:600].lstrip().lower()
+    return head.startswith(b"<?xml") or b"<rss" in head or b"<feed" in head
+
+
+def _record_bing(query: str, ok: bool, kind: str, reason: str, items: int) -> None:
+    """记录一次 Bing 查询的诊断结果（模块级，供 harvest 汇总成 result["sources"]）。"""
+    BING_DIAG["queries"][query] = {"ok": ok, "kind": kind, "reason": reason, "items": items}
+    BING_DIAG["ok"] = any(item["ok"] for item in BING_DIAG["queries"].values())
+    if not ok:
+        BING_DIAG["kind"] = kind or BING_DIAG["kind"]
+        BING_DIAG["reason"] = reason or BING_DIAG["reason"]
+        # 不抛异常、也不静默：Bing 间歇性返 HTML 时必须能在日志里看见
+        logger.warning("Bing 源本次不可用（%s）：%s", kind or "unknown", reason or "无结果")
+
+
+def search_bing_news(query: str, limit: int = 8) -> Optional[List[Dict[str, str]]]:
+    """Bing 新闻 RSS：主源。返回真实条目，失败 / 非 RSS / 无结果都返回 None。
+
+    实测两个坑：
+    1. 带 ``Accept-Language: zh-CN`` 时 Bing 会返回 HTML 新闻页（200 但不是 RSS）；
+    2. 关键词太窄（如「AI换脸 诈骗」）时 RSS 合法但 0 条目。
+    两种情况都写进 ``BING_DIAG``，由 harvest 汇总成 ``sources.bing`` 返回给前端。
+    """
+    try:
+        resp = _get(BING_NEWS, {"q": query, "format": "rss"})
+    except Exception as exc:
+        _record_bing(query, False, "exception", "{}: {}".format(type(exc).__name__, exc), 0)
+        return None
+    if resp.status_code != 200:
+        _record_bing(query, False, "http", "HTTP {}".format(resp.status_code), 0)
+        return None
+    if not _looks_like_feed(resp.content):
+        _record_bing(query, False, "html", "返回 HTML 而非 RSS（疑似反爬/区域路由）", 0)
+        return None
+
+    docs: List[Dict[str, str]] = []
+    for doc in _parse_feed(resp.content, source="web:bing"):
+        text = doc["title"] + " " + doc["body"]
+        if any(word in text for word in BLACKLIST):
+            continue
+        docs.append(doc)
         if len(docs) >= limit:
             break
-    return docs or None
+    if not docs:
+        _record_bing(query, False, "empty", "RSS 有效但该关键词 0 条结果", 0)
+        return None
+    _record_bing(query, True, "rss", "", len(docs))
+    return docs
 
 
 def fetch_chinanews_fz(limit: int = 8) -> Optional[List[Dict[str, str]]]:
@@ -264,49 +367,104 @@ def fetch_chinanews_fz(limit: int = 8) -> Optional[List[Dict[str, str]]]:
         return None
     if resp.status_code != 200:
         return None
-    xml = _decode(resp)
 
     docs: List[Dict[str, str]] = []
-    for raw in _rss_items(xml):
-        title = _rss_tag(raw, "title")
-        body = _rss_tag(raw, "description") or _rss_tag(raw, "content:encoded")
-        if not title:
-            continue
-        text = title + " " + body
+    for doc in _parse_feed(resp.content, source="web:chinanews"):
+        text = doc["title"] + " " + doc["body"]
         if not any(hint in text for hint in FRAUD_HINTS):
             continue
         if any(word in text for word in BLACKLIST):
             continue
-        url = _rss_raw_tag(raw, "link")
-        docs.append(
-            {
-                "title": title[:120],
-                "body": (body or title)[:400],
-                "source": "web:chinanews",
-                "url": url,
-                "published": _rss_tag(raw, "pubDate"),
-            }
-        )
+        docs.append(doc)
         if len(docs) >= limit:
             break
     return docs or None
 
 
-def fetch_12321_warn(limit: int = 8) -> Optional[List[Dict[str, str]]]:
-    """12321 网络不良与垃圾信息举报中心·预警：官方源，列表页解析 <a> 标题 + 链接。
+def _extract_text_con(page: str) -> str:
+    """从 12321 详情页取正文容器 ``div.textCon``；【图解】类文章该容器为空，返回空串。
 
-    该页为 jQuery 渲染，文章标题在 ``<a>`` 的 title 属性里（内文是缩略图），
-    因此直接抓 ``href="…aid=…"`` + ``title="…"`` 的组合。
+    trafilatura 对这类页面只能抽到页头/分享按钮，所以这里按站点结构精确取。
+    """
+    try:
+        from lxml import html as lxml_html
+    except Exception:
+        return ""
+    try:
+        tree = lxml_html.fromstring(page)
+    except Exception:
+        return ""
+    text = ""
+    for node in tree.xpath("//div[contains(@class,'textCon')]"):
+        candidate = _clean(node.text_content())
+        if len(candidate) > len(text):
+            text = candidate
+    return text
+
+
+# 12321 详情页在正文容器前会混入弹窗/面包屑/分享脚本，这些片段不能当成正文
+_NAV_MARKERS = (
+    "提交成功", "感谢您的反馈", "窗口将于", "防骗预警", "文章来源",
+    "更新时间", "当前位置", "首页", "分享到", "您的意见或建议",
+)
+
+
+def _strip_leading_nav(text: str) -> str:
+    """砍掉正文前的导航/模板片段，从第一段真正的正文开始。
+
+    12321 详情页（以及部分被 trafilatura 抽到的页面）会把「提交成功，感谢您的反馈…
+    防骗预警 - 正文 文章来源：… 更新时间：… 分享到：」放在正文前面，直接入库会把导航当话术。
+    做法：只看开头 200 字，反复砍到「最后一个导航词之后」，最多砍 6 层。
+    """
+    cleaned = _clean(text)
+    if not cleaned:
+        return ""
+    for _ in range(6):
+        head = cleaned[:200]
+        cut = 0
+        for marker in _NAV_MARKERS:
+            pos = head.find(marker)
+            if pos != -1:
+                cut = max(cut, pos + len(marker))
+        if not cut:
+            break
+        cleaned = cleaned[cut:].lstrip(" 　\t，,。.;；:：!！?？-—|、/\\>»·")
+        if not cleaned:
+            return ""
+    # 12321 详情页的时间戳会残留在正文前面（2026-11-09 10:15:25 近日，…）
+    return re.sub(r"^\d{4}-\d{1,2}-\d{1,2}(\s+\d{1,2}:\d{2}(:\d{2})?)?\s*", "", cleaned).lstrip()
+
+
+def fetch_12321_body(url: str, timeout: int = ARTICLE_TIMEOUT_S) -> str:
+    """抓 12321 详情页正文；失败、容器为空或剥掉导航后太短都返回空串。"""
+    try:
+        resp = _get(url, retries=0)  # 单次尝试：详情页多，重试会把总时限吃满
+    except Exception:
+        return ""
+    if resp.status_code != 200:
+        return ""
+    return _strip_leading_nav(_extract_text_con(_decode(resp)))
+
+
+def fetch_12321_warn(limit: int = 8) -> Tuple[List[Dict[str, str]], int]:
+    """12321 举报中心·预警：列表页取标题+链接，再逐条打详情页取正文。
+
+    列表页文章标题在 ``<a>`` 的 title 属性里（内文是缩略图），正文只在详情页的
+    ``div.textCon`` 里。抽不到正文、或正文短于 ``MIN_BODY_LEN`` 的条目**直接丢弃**
+    （【图解】类文章正文是图片），绝不用标题硬凑条目。
+
+    返回 ``(合格条目, 实际抓取的详情页数)``，后者用于汇报「有标题但抽不到正文」而跳过的条数。
     """
     try:
         resp = _get(WARN_12321)
     except Exception:
-        return None
+        return [], 0
     if resp.status_code != 200:
-        return None
+        return [], 0
     page = _decode(resp)
 
-    docs: List[Dict[str, str]] = []
+    titles: List[Tuple[str, str]] = []
+    seen_urls = set()
     pattern = re.compile(
         r'<a\b[^>]*?href="([^"]*?aid=[^"]*?)"[^>]*?title="([^"]+)"',
         re.I,
@@ -316,18 +474,33 @@ def fetch_12321_warn(limit: int = 8) -> Optional[List[Dict[str, str]]]:
         if not title:
             continue
         url = urljoin(WARN_12321, _html.unescape(href.strip()))
+        if url in seen_urls:  # 列表页同一篇文章会出现两条 <a>
+            continue
+        seen_urls.add(url)
+        titles.append((title[:120], url))
+        if len(titles) >= limit:
+            break
+
+    deadline = time.time() + WARN_12321_BUDGET_S
+    docs: List[Dict[str, str]] = []
+    attempted = 0
+    for title, url in titles[:WARN_12321_MAX_PAGES]:
+        if time.time() >= deadline:  # 总时限到了就停，已拿到的照常返回
+            break
+        attempted += 1
+        body = fetch_12321_body(url)
+        if len(body) < MIN_BODY_LEN:
+            continue
         docs.append(
             {
-                "title": title[:120],
-                "body": title[:400],
+                "title": title,
+                "body": body[:1200],
                 "source": "web:12321",
                 "url": url,
                 "published": "",
             }
         )
-        if len(docs) >= limit:
-            break
-    return docs or None
+    return docs, attempted
 
 
 def _clean(text: Any) -> str:
@@ -335,21 +508,199 @@ def _clean(text: Any) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
-def _category_of(text: str) -> str:
-    """按命中关键词数量打分取最高；通用词不再抢占具体分类。"""
+def _article_config(timeout: int) -> Any:
+    """给 trafilatura 一份把下载超时压到 ``timeout`` 秒的配置副本。
+
+    trafilatura 2.x 的 ``fetch_url`` 没有 timeout 参数（默认 DOWNLOAD_TIMEOUT=30），
+    直接调用会让单篇慢站点拖垮整次 harvest，故显式调低。
+    """
+    try:
+        import configparser
+
+        from trafilatura.settings import DEFAULT_CONFIG
+
+        cfg = configparser.ConfigParser()
+        cfg.read_dict({"DEFAULT": dict(DEFAULT_CONFIG["DEFAULT"])})
+        cfg["DEFAULT"]["download_timeout"] = str(int(timeout))
+        cfg["DEFAULT"]["max_file_size"] = "4000000"
+        return cfg
+    except Exception:
+        return None
+
+
+def fetch_article(url: str, timeout: int = ARTICLE_TIMEOUT_S) -> str:
+    """抓原文并抽取正文；任何失败都返回空串（调用方回落摘要，不算错误）。
+
+    代理只走环境变量：trafilatura 用 urllib3，未必读我们的 httpx 代理配置，
+    因此失败后改用 ``_get``（读 HTTP(S)_PROXY）兜底抓一次 HTML。
+    """
+    if trafilatura is None or not str(url or "").startswith(("http://", "https://")):
+        return ""
+
+    # 先用自己的 httpx 抓（会读 HTTP(S)_PROXY）：trafilatura.fetch_url 走 urllib3，
+    # 不认 HTTP 代理，在有代理的环境里会白等满 10 秒超时才轮到兜底。
+    html = ""
+    try:
+        resp = _get(url, retries=0)
+        if resp.status_code == 200:
+            html = _decode(resp)
+    except Exception:
+        html = ""
+    if not html:
+        try:
+            cfg = _article_config(timeout)
+            html = trafilatura.fetch_url(url, config=cfg) if cfg else trafilatura.fetch_url(url)
+        except Exception:
+            html = ""
+    if not html:
+        return ""
+    try:
+        # 同样剥掉页头的导航/分享片段（trafilatura 对部分站点会把它们当正文）
+        return _strip_leading_nav(
+            trafilatura.extract(
+                html,
+                include_comments=False,
+                include_tables=False,
+                favor_recall=True,
+            )
+            or ""
+        )
+    except Exception:
+        return ""
+
+
+def _enrich_bodies(docs: List[Dict[str, str]]) -> Tuple[int, int, int]:
+    """对通过案例过滤的前 N 条候选抓正文，返回 (tried, ok, elapsed_ms)。
+
+    RSS 的 summary 通常只有 200 字摘要，抓全文能让 scam_script 更像真实话术；
+    但整次抓取受 ``ARTICLE_BUDGET_S`` 累计时限约束，超时后的条目直接用摘要。
+    """
+    started = time.time()
+    deadline = started + ARTICLE_BUDGET_S
+    tried = ok = 0
+    for doc in docs[:ARTICLE_MAX_DOCS]:
+        if time.time() >= deadline:
+            break
+        url = str(doc.get("url") or "")
+        if not url.startswith(("http://", "https://")):
+            continue
+        tried += 1
+        # 单篇超时也不许越过总预算：剩余时间不足时按剩余时间抓
+        remaining = max(3.0, deadline - time.time())
+        full = fetch_article(url, timeout=int(min(ARTICLE_TIMEOUT_S, remaining)))
+        if len(full) > max(len(doc.get("body") or ""), 60):
+            doc["body"] = full[:1200]
+            ok += 1
+    return tried, ok, int((time.time() - started) * 1000)
+
+
+# ---------------------------------------------------------------------------
+# 关键词轮询：轮次索引落盘，跨进程 / 跨 CI 运行换词
+# ---------------------------------------------------------------------------
+
+
+def _load_state() -> Dict[str, Any]:
+    try:
+        data = json.loads(HARVEST_STATE_JSON.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_state(index: int) -> None:
+    try:
+        HARVEST_STATE_JSON.parent.mkdir(parents=True, exist_ok=True)
+        HARVEST_STATE_JSON.write_text(
+            json.dumps(
+                {"last_index": int(index), "last_run": time.strftime("%Y-%m-%dT%H:%M:%S")},
+                ensure_ascii=False,
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+    except Exception:
+        pass  # 状态文件写不了不能阻断采集本身
+
+
+def rotate_queries(count: int = QUERIES_PER_RUN) -> Tuple[List[str], int]:
+    """按轮次索引取相邻 ``count`` 个关键词，返回 (关键词列表, 下一次的索引)。"""
+    total = len(QUERY_POOL)
+    if total == 0:  # 池被清空时退回默认词，避免 harvest 抓空
+        return [DEFAULT_QUERY], 0
+    count = max(1, min(int(count or 1), total))
+    try:
+        start = int(_load_state().get("last_index") or 0)
+    except (TypeError, ValueError):
+        start = 0
+    start %= total
+    return [QUERY_POOL[(start + offset) % total] for offset in range(count)], (start + count) % total
+
+
+# 纯「媒介/渠道」词：短信、电话、链接本身不是骗术类型。
+# 只命中这类词就定分类等于按渠道归类（「警惕…诈骗陷阱」正文里有「短信」→ 判成验证码类），必然判错。
+MEDIA_WORDS = {"短信", "电话", "微信", "qq", "邮件", "链接", "二维码"}
+
+
+def _category_scored(text: str, skip_media: bool = False) -> Tuple[str, int]:
+    """按命中关键词数量打分取最高，返回 (分类, 命中数)；未命中返回 ("", 0)。
+
+    ``skip_media=True`` 时媒介词不计入命中数：某分类的命中全部来自媒介词，就等于没命中。
+    """
     text_low = (text or "").lower()
     best_category = ""
     best_score = 0
     for category, words in CATEGORY_RULES:
-        score = sum(1 for word in words if word.lower() in text_low)
+        score = 0
+        for word in words:
+            if skip_media and word.lower() in MEDIA_WORDS:
+                continue
+            if word.lower() in text_low:
+                score += 1
         if score > best_score:
             best_score = score
             best_category = category
-    return best_category or "AI换脸与拟声冒充"
+    return best_category, best_score
+
+
+def _category_of(text: str) -> str:
+    """按命中关键词数量打分取最高；通用词不再抢占具体分类。"""
+    return _category_scored(text)[0] or DEFAULT_CATEGORY
+
+
+def _category_prefer_title(title: str, body: str = "") -> str:
+    """标题优先判分类，标题全 0 命中才看「标题 + 正文开头」，仍未命中返回空串。
+
+    新闻正文必然出现「公安分局 / 民警 / 派出所 / 反诈中心」，那只是破案叙述；
+    标题通常点明骗术类型（「刷单返利圈套」「冒充客服退款」），用它判更准。
+    标题没线索时只取正文前 200 字：开头一般交代骗术类型，后面全是案情经过，
+    用全文会让「投资/理财」这类后文词压过「刷单返利」。
+    全程排除 ``MEDIA_WORDS``：只命中「短信/链接」这种媒介词不算命中。
+    """
+    by_title, score = _category_scored(title, skip_media=True)
+    if score > 0:
+        return by_title
+    if not body:
+        return ""
+    return _category_scored("{} {}".format(title or "", str(body)[:200]), skip_media=True)[0]
 
 
 def _risk_of(text: str) -> str:
     return "high" if any(word in text for word in RISK_HIGH_WORDS) else "medium"
+
+
+def _risk_of_entry(title: str, body: str = "") -> str:
+    """标题优先判风险等级。
+
+    标题出现资金引导表述（转账 / 验证码 / 安全账户…）→ high；
+    标题没命中时，只有正文里出现「安全账户 / 保证金 / 共享屏幕」这类骗术引导语才升 high。
+    正文里的「转账」多为案情叙述，不能据此把整库新闻都判成 high。
+    """
+    if _risk_of(title) == "high":
+        return "high"
+    if any(word in (body or "") for word in RISK_STRONG_WORDS):
+        return "high"
+    return "medium"
 
 
 def _keywords_of(text: str, limit: int = 6) -> List[str]:
@@ -366,7 +717,82 @@ def _keywords_of(text: str, limit: int = 6) -> List[str]:
 
 
 def content_hash(scene: str, script: str) -> str:
-    return hashlib.sha256((scene.strip() + "|" + script.strip()).encode("utf-8")).hexdigest()
+    """场景 + 话术的 SHA-256；归一化口径与 ETL 完全一致（见 api/kb_hash.py）。"""
+    if _kb_content_hash is not None:
+        return _kb_content_hash(scene, script)
+    return hashlib.sha256((str(scene).strip() + "|" + str(script).strip()).encode("utf-8")).hexdigest()
+
+
+# 归一时要剔除的追踪参数（12321 的 ?aid=12158.html 是文章唯一标识，必须保留）
+_TRACKING_PARAMS = {"ref", "from", "source", "spm", "share", "wfr", "form", "sourcedomain"}
+
+
+def _normalize_url(url: str) -> str:
+    """URL 归一化：小写 scheme/host、去 fragment、去追踪参数、去尾部斜杠。
+
+    只剔 utm_* / ref / from 这类追踪参数，**不整体丢 query**：
+    12321 的文章地址就是 ``/arc?aid=12158.html``，丢掉 query 会让全站条目的键撞成一个。
+    """
+    raw = str(url or "").strip()
+    if not raw:
+        return ""
+    try:
+        parsed = urlparse(raw)
+        if not parsed.scheme or not parsed.netloc:
+            return raw.split("#")[0].rstrip("/")
+        query = [
+            (key, value)
+            for key, value in parse_qsl(parsed.query, keep_blank_values=True)
+            if not (key.lower().startswith("utm_") or key.lower() in _TRACKING_PARAMS)
+        ]
+        return urlunparse(
+            (
+                parsed.scheme.lower(),
+                parsed.netloc.lower(),
+                parsed.path.rstrip("/") or "/",
+                "",
+                urlencode(query),
+                "",
+            )
+        )
+    except Exception:
+        return raw.split("#")[0].rstrip("/")
+
+
+def _strip_title_prefix(title: str, script: str) -> str:
+    """去掉 scam_script 开头拼进去的标题。
+
+    同一条新闻在不同管线里会写成「纯正文」和「标题 + 正文」，只差个标题前缀，
+    不剥掉就会算出两个 digest，同一篇文章重复入库（AF-3008 vs AF-3035 就是这么来的）。
+    """
+    text = str(script or "").strip()
+    head = _clean(title or "")
+    if head and text.startswith(head):
+        return text[len(head):].lstrip(" 　\t，,。.;；:：!！?？-—|、")
+    return text
+
+
+def _dedupe_keys(item: Dict[str, Any]) -> set:
+    """一条候选的全部去重键：URL（有的话）+ 归一化正文的 content_hash。
+
+    同时给出两个键才能和「没有 url 字段的老条目」比对：
+    新条目只要 URL 或「去掉标题前缀后的正文 hash」命中库里的任意一条，就算重复。
+    """
+    keys = set()
+    normalized = _normalize_url(item.get("url") or "")
+    if normalized:
+        keys.add("url:" + normalized)
+    scene = str(item.get("scene") or item.get("title") or "")
+    script = str(item.get("scam_script") or "")
+    # 原始 content_hash 保留：老条目是「纯正文」、新候选是「标题+正文」，但两者 raw hash
+    # 在 scene 相同时仍可能一致，去掉这个键会让历史上的重复判定退化。
+    keys.add(content_hash(scene, script))
+    keys.add(content_hash(scene, _strip_title_prefix(item.get("title") or scene, script)))
+    # 场景（标题）也当键：老条目没有 url，且当初入库用的是 RSS 摘要、现在用正文全文，
+    # 同一篇文章的 script 完全不同。validate_kb.py 要求 scene 唯一，所以 scene 天然是主键。
+    if _clean(scene):
+        keys.add("scene:" + _clean(scene))
+    return keys
 
 
 def llm_structure(docs: List[Dict[str, str]], limit: int) -> Optional[List[Dict[str, Any]]]:
@@ -414,7 +840,9 @@ def build_entries(docs: List[Dict[str, str]], limit: int, use_llm: bool) -> List
                 script = _clean(item.get("script")) or _clean(doc["body"])
                 if len(scene) < 4 or len(script) < 20:
                     continue
-                category = _clean(item.get("category")) or _category_of(scene + script)
+                category = _clean(item.get("category")) or (
+                    _category_prefer_title(scene, script) or _category_of(scene + script)
+                )
                 risk = _clean(item.get("risk")).lower()
                 built.append(
                     {
@@ -423,11 +851,12 @@ def build_entries(docs: List[Dict[str, str]], limit: int, use_llm: bool) -> List
                         "scene": scene[:60],
                         "scam_script": script[:400],
                         "category": category if category in {c[0] for c in CATEGORY_RULES} else _category_of(scene),
-                        "risk_level": risk if risk in {"high", "medium", "low"} else _risk_of(script),
+                        "risk_level": risk if risk in {"high", "medium", "low"} else _risk_of_entry(scene, script),
                         "counter_strategy": _clean(item.get("counter"))[:300] or COUNTER_TEMPLATES[_category_of(scene)],
                         "keywords": [str(k)[:12] for k in (item.get("keywords") or [])][:6]
                         or _keywords_of(scene + script),
                         "source": doc["source"] + "+llm",
+                        "url": doc.get("url", ""),
                     }
                 )
             if built:
@@ -436,7 +865,10 @@ def build_entries(docs: List[Dict[str, str]], limit: int, use_llm: bool) -> List
     built = []
     for doc in docs:
         text = doc["title"] + " " + doc["body"]
-        category = _category_of(text)
+        category = _category_prefer_title(doc["title"], doc["body"])
+        if not category:
+            # 标题与正文都没命中任何分类 → 归不了类，硬塞进默认分类只会污染检索，跳过
+            continue
         body = doc["body"]
         script = body[:400] if len(body) >= 20 else ("{}，诱导受害人转账或提供验证码。".format(doc["title"]))[:400]
         built.append(
@@ -446,10 +878,11 @@ def build_entries(docs: List[Dict[str, str]], limit: int, use_llm: bool) -> List
                 "scene": doc["title"][:60],
                 "scam_script": script,
                 "category": category,
-                "risk_level": _risk_of(text),
+                "risk_level": _risk_of_entry(doc["title"], body),
                 "counter_strategy": COUNTER_TEMPLATES[category],
                 "keywords": _keywords_of(text),
                 "source": doc["source"],
+                "url": doc.get("url", ""),
             }
         )
     return built
@@ -464,33 +897,73 @@ def _next_id(entries: List[Dict[str, Any]]) -> int:
     return max_no + 1
 
 
+def _split_source_result(result: Any) -> Tuple[Optional[List[Dict[str, str]]], int]:
+    """把各源返回值统一成 ``(合格条目, 原始条目数)``。
+
+    多数源返回条目列表；12321 要额外打详情页取正文，因此返回 ``(docs, 列表页标题数)``，
+    以便汇报「抓到但没正文」而跳过的条数。``None`` / 空列表视为 0 条。
+    """
+    if isinstance(result, tuple) and len(result) == 2:
+        docs, raw = result
+        return (docs or None), int(raw or 0)
+    items = list(result or [])
+    return (items or None), len(items)
+
+
 def harvest(
-    query: str = DEFAULT_QUERY,
+    query: Optional[str] = None,
     limit: int = 8,
     use_llm: bool = False,
     write_json: bool = True,
     write_db: bool = True,
     refresh_rag: bool = True,
 ) -> Dict[str, Any]:
-    """执行一次真实采集；返回 {fetched, chain, inserted, duplicates, ...}。
+    """执行一次真实采集；返回 {fetched, chain, inserted, duplicates, items, ...}。
 
-    ``chain`` 记录每个源的成败与条数（如 ``["web:bing:12", "web:chinanews:6"]``）；
-    一个源都没抓到就返回 ``inserted=0``，不做任何模板补齐。
+    ``query`` 不传（None）时从 ``QUERY_POOL`` 按轮次取相邻两个关键词轮询，
+    显式传入则只用它、不写轮次状态。``chain`` 记录每个源的产出条数
+    （如 ``["web:bing:12", "web:chinanews:6"]``）；一个源都没抓到就返回
+    ``inserted=0``，不做任何模板补齐。``items`` 含**全部候选**，用 ``status``
+    区分 inserted / duplicate。
     """
     started = time.time()
 
+    if query:
+        queries = [query]
+        next_index: Optional[int] = None
+    else:  # 关键词轮询：反复跑不会一直搜同一个词
+        queries, next_index = rotate_queries()
+
+    # 每次采集重置 Bing 诊断，避免上一轮的失败原因污染本轮 sources
+    BING_DIAG.update({"ok": False, "kind": "", "reason": "", "queries": {}})
+
     collected: List[Dict[str, str]] = []
     seen_titles = set()
+    warn_raw = 0  # 12321 实际抓取的详情页数（用于汇报「抓到但没正文」而跳过的条数）
+    skipped_no_body = 0
+    attempted_sources = set()
     for name in SOURCE_CHAIN:
         if name == "bing":
-            docs = search_bing_news(query, limit)
+            # Bing 是检索源：池里的每个关键词各抓 limit 条，合并去重
+            result: Any = None
+            docs: Optional[List[Dict[str, str]]] = None
+            for one_query in queries:
+                part = search_bing_news(one_query, limit)
+                if part:
+                    docs = (docs or []) + part
+            result = docs
         elif name == "chinanews":
-            docs = fetch_chinanews_fz(limit)
+            result = fetch_chinanews_fz(limit)
         elif name == "12321":
-            docs = fetch_12321_warn(limit)
+            result = fetch_12321_warn(limit)
         else:
-            docs = None
+            result = None
 
+        attempted_sources.add(name)
+        docs, raw = _split_source_result(result)
+        if name == "12321":
+            warn_raw = raw
+            skipped_no_body = max(0, raw - len(docs or []))
         if not docs:
             continue
         for doc in docs:
@@ -505,11 +978,19 @@ def harvest(
     collected = [doc for doc in collected if _is_case(doc)]
     dropped = len(dropped_titles)
     fetched = len(collected)
+
+    # 通过的候选里前 N 条抓原文正文（RSS 摘要通常只有 200 字），总时限 20 秒
+    article_tried, article_ok, article_ms = _enrich_bodies(collected)
+
     # 三源各抓 limit 条，必须全部参与结构化：原 build_entries(collected, limit, ...) 内部的
     # docs[:limit] 只取前 limit 条，会把 chinanews / 12321 的条目静默丢弃，而 chain 仍显示各源条数。
     # 这里把 build 上限设为已收条数，让每个源都真正产出。
     build_limit = len(collected) or limit
     candidates = build_entries(collected, build_limit, use_llm) if collected else []
+    # 标题与正文都没命中任何分类的条目在 build_entries 里被跳过（归不了类，入库只会污染检索）
+    skipped_nocategory = 0 if use_llm else sum(
+        1 for doc in collected if not _category_prefer_title(doc.get("title", ""), doc.get("body", ""))
+    )
     # chain 记「每源真正产出的条目数」（按 candidate 的来源分组），不再是抓取原始条数，
     # 保证前端看到的「来源:条数」与实际入库来源一致。
     chain: List[str] = []
@@ -519,11 +1000,51 @@ def harvest(
         )
         if count:
             chain.append("web:{}:{}".format(name, count))
+    # 抓了却 0 条产出的源也要显式记 0，别让前端以为这个源没被访问
+    for name in SOURCE_CHAIN:
+        if name in attempted_sources and not any(entry.startswith("web:{}:".format(name)) for entry in chain):
+            chain.append("web:{}:0".format(name))
     source = "+".join(chain) if chain else "web:none"
+
+    # 各源健康状况：Bing 挂了就意味着本轮「关键词轮询」没有任何实际作用（另两个源与 query 无关）
+    bing_ok = bool(BING_DIAG["ok"])
+    sources: Dict[str, Any] = {
+        "bing": {
+            "ok": bing_ok,
+            "reason": "" if bing_ok else (BING_DIAG["reason"] or "无结果"),
+            "kind": BING_DIAG["kind"],
+            "items": sum(entry["items"] for entry in BING_DIAG["queries"].values()),
+            "queries": {q: dict(v) for q, v in BING_DIAG["queries"].items()},
+        },
+        "chinanews": {
+            "ok": any(entry.startswith("web:chinanews:") and not entry.endswith(":0") for entry in chain),
+            "items": sum(1 for item in candidates if str(item.get("source", "")) == "web:chinanews"),
+        },
+        "12321": {
+            "ok": bool(warn_raw) and skipped_no_body < warn_raw,
+            "reason": "" if warn_raw and skipped_no_body < warn_raw else "详情页无正文，全部跳过",
+            "pages": warn_raw,
+            "items": sum(1 for item in candidates if str(item.get("source", "")) == "web:12321"),
+        },
+    }
+    # 只有 Bing 带 query 语义；它挂了就等于本轮没在轮询，日志里必须说清楚
+    keywords_effective = bing_ok
+    if not keywords_effective:
+        logger.warning(
+            "Bing 采集不可用（%s），本轮 keywords=%s 未生效：chinanews/12321 与关键词无关",
+            BING_DIAG["reason"] or "无结果",
+            queries,
+        )
 
     payload = json.loads(KB_JSON.read_text(encoding="utf-8"))
     entries = payload["entries"]
-    existing = {content_hash(e["scene"], e["scam_script"]) for e in entries}
+    # 去重键 = URL（老条目没有该字段，留空）+「剥掉标题前缀后」的 content_hash。
+    # 只比 content_hash 会漏掉「纯正文 vs 标题+正文」这种同一篇文章的两种写法。
+    existing_keys = set()
+    existing_scripts = set()
+    for entry in entries:
+        existing_keys |= _dedupe_keys(entry)
+        existing_scripts.add(str(entry.get("scam_script", "")))
 
     # 运行期不写 JSON 时，数据库里已有的条目也应计为重复，避免虚报「新增」
     if write_db:
@@ -533,18 +1054,37 @@ def harvest(
 
             init_db()
             with SessionLocal() as db:
-                existing |= {row[0] for row in db.query(AntifraudKB.content_hash).all()}
+                rows = db.query(AntifraudKB.content_hash, AntifraudKB.scam_script, AntifraudKB.scene).all()
+                for digest, script, scene in rows:
+                    existing_keys.add(digest)
+                    existing_keys |= _dedupe_keys(
+                        {"title": scene, "scene": scene, "scam_script": script, "url": ""}
+                    )
+                    existing_scripts.add(str(script or ""))
         except Exception:
             pass
 
     next_no = _next_id(entries)
 
     inserted_items: List[Dict[str, Any]] = []
+    # items 含**全部候选**（含重复），用 status 区分，前端才能看到「抓到了但没新增」的明细
+    items: List[Dict[str, Any]] = []
     duplicates = 0
     for item in candidates:
-        digest = content_hash(item["scene"], item["scam_script"])
-        if digest in existing:
+        keys = _dedupe_keys(item)
+        script = str(item["scam_script"])
+        if keys & existing_keys or script in existing_scripts:
             duplicates += 1
+            items.append(
+                {
+                    "title": item["title"],
+                    "source": item["source"],
+                    "url": item.get("url", ""),
+                    "status": "duplicate",
+                    "category": item["category"],
+                    "risk_level": item["risk_level"],
+                }
+            )
             continue
         entry = {
             "id": "AF-{:04d}".format(next_no),
@@ -557,10 +1097,22 @@ def harvest(
             "counter_strategy": item["counter_strategy"],
             "keywords": item["keywords"],
             "source": item["source"],
+            "url": item.get("url", ""),
         }
-        existing.add(digest)
+        existing_keys |= keys
+        existing_scripts.add(script)
         next_no += 1
         inserted_items.append(entry)
+        items.append(
+            {
+                "title": item["title"],
+                "source": item["source"],
+                "url": item.get("url", ""),
+                "status": "inserted",
+                "category": item["category"],
+                "risk_level": item["risk_level"],
+            }
+        )
 
     if inserted_items and write_json:
         entries.extend(inserted_items)
@@ -620,6 +1172,10 @@ def harvest(
         except Exception:
             rag_added = 0
 
+    # 轮次状态落盘：只在真正会落库的调用里写（单测 / 只读探测不污染状态文件）
+    if next_index is not None and (write_json or write_db):
+        _save_state(next_index)
+
     return {
         "fetched": fetched,
         "fetched_raw": fetched_raw,
@@ -628,8 +1184,19 @@ def harvest(
         "chain": chain,
         "inserted": len(inserted_items),
         "duplicates": duplicates,
-        "items": inserted_items,
+        "items": items,
         "source": source,
+        "queries": queries,
+        # Bing 挂了 = 本轮没在轮询（另两个源与 query 无关），前端/日志据此别宣称「已换关键词」
+        "keywords_effective": keywords_effective,
+        "sources": sources,
+        "article_tried": article_tried,
+        "article_ok": article_ok,
+        "article_ms": article_ms,
+        # 跳过明细（不进 items）：前端用它解释「抓了 N 条为什么只入库 M 条」
+        "skipped": {"nocategory": skipped_nocategory, "nobody": skipped_no_body},
+        "skipped_no_body": skipped_no_body,
+        "skipped_nocategory": skipped_nocategory,
         "db_inserted": db_inserted,
         "rag_added": rag_added,
         "total": len(entries),
@@ -639,7 +1206,7 @@ def harvest(
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="联网采集最新反诈案例并去重入库")
-    parser.add_argument("--query", default=DEFAULT_QUERY)
+    parser.add_argument("--query", default=None, help="显式指定检索词；不传则按 QUERY_POOL 轮询")
     parser.add_argument("--limit", type=int, default=8)
     parser.add_argument("--use-llm", action="store_true")
     parser.add_argument("--write-json", action="store_true", help="把新增条目写回 data/antifraud_kb.json（CI 用）")
@@ -654,8 +1221,8 @@ def main() -> int:
         write_db=not args.no_db,
     )
     print(json.dumps({k: v for k, v in result.items() if k != "items"}, ensure_ascii=False, indent=2))
-    for item in result["items"][:5]:
-        print("  + {} {}".format(item["id"], item["scene"]))
+    for item in result["items"][:10]:
+        print("  [{}] {}".format(item.get("status"), item.get("title", "")))
     return 0
 
 

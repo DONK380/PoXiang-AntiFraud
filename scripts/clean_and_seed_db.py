@@ -13,7 +13,6 @@ CLI：
 
 from __future__ import annotations
 
-import hashlib
 import json
 import re
 import sys
@@ -26,6 +25,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from api.database import SessionLocal, init_db  # noqa: E402
+from api.kb_hash import content_hash  # noqa: E402  与采集管线共用同一 hash 口径
 from api.models import AntifraudKB, HoneypotLog  # noqa: E402
 from modules.agent.classify import build_title, infer_category, infer_intent, is_dirty  # noqa: E402
 
@@ -91,11 +91,6 @@ def normalize_risk(raw: Any) -> Tuple[str, bool]:
     if mapped:
         return mapped, mapped != value
     return "medium", True
-
-
-def content_hash(scene: str, script: str) -> str:
-    payload = (scene.strip() + "|" + script.strip()).encode("utf-8")
-    return hashlib.sha256(payload).hexdigest()
 
 
 def clean_entries(raw_entries: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], Dict[str, int]]:
@@ -184,7 +179,12 @@ def fix_dirty_rows() -> Dict[str, int]:
 
 
 def run(force: bool = False) -> Dict[str, Any]:
-    """执行清洗并增量入库（按 content_hash 去重）；``force=True`` 时清空重建。"""
+    """执行清洗并**幂等**入库（按 entry_id upsert，按 content_hash 去重）。
+
+    ``force=True`` 时清空重建。``force=False`` 的增量路径必须能反复跑：
+    同 entry_id 的行只更新字段，绝不裸 INSERT —— 否则叠加 entry_id 唯一索引会撞
+    ``UNIQUE constraint failed: antifraud_kb.entry_id``（Vic-2 复现的那次事故）。
+    """
     init_db()
     entries, stats = clean_entries(load_raw_entries())
 
@@ -193,20 +193,39 @@ def run(force: bool = False) -> Dict[str, Any]:
             db.query(AntifraudKB).delete()
             db.flush()
 
-        existing = {row[0] for row in db.query(AntifraudKB.content_hash).all()}
+        rows_by_id = {row.entry_id: row for row in db.query(AntifraudKB).all()}
+        existing_hashes = {row.content_hash for row in rows_by_id.values()}
 
         inserted = 0
+        updated = 0
         skipped = 0
         for entry in entries:
-            if entry["content_hash"] in existing:
+            current = rows_by_id.get(entry["entry_id"])
+            if current is not None:
+                # 同一条目：字段有变化就更新（幂等），hash 跟着重算
+                changed = False
+                for field in ("scene", "category", "risk_level", "scam_script", "counter_strategy", "keywords", "content_hash"):
+                    value = entry[field]
+                    if getattr(current, field) != value:
+                        setattr(current, field, value)
+                        changed = True
+                if changed:
+                    existing_hashes.add(entry["content_hash"])
+                    updated += 1
+                continue
+            if entry["content_hash"] in existing_hashes:
+                # 同内容不同 id（历史遗留）：跳过，避免撞 content_hash 唯一索引
                 skipped += 1
                 continue
-            db.add(AntifraudKB(**entry))
-            existing.add(entry["content_hash"])
+            row = AntifraudKB(**entry)
+            db.add(row)
+            rows_by_id[entry["entry_id"]] = row
+            existing_hashes.add(entry["content_hash"])
             inserted += 1
         db.commit()
 
         stats["inserted"] = inserted
+        stats["updated"] = updated
         stats["skipped_existing"] = skipped
         stats["total_in_db"] = db.query(AntifraudKB).count()
 

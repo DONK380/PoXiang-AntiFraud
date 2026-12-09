@@ -1,5 +1,5 @@
 # ============================================================
-# 破相 PoXiang · HorizontalPodAutoscaler（v5.0）
+# 破相 PoXiang · HorizontalPodAutoscaler（v5.1）
 # 视频鉴伪是 CPU 密集型（OpenCV + MediaPipe），按 CPU 触发扩容：
 #   常态 2 副本 → 洪峰最多 6 副本；CPU 目标利用率 70%
 #

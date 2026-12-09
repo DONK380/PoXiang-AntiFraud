@@ -87,6 +87,7 @@ data/poxiang.db
 data/legacy/
 data/tmp/
 data/.npm-cache/
+data/.pip-cache/
 
 # ---- 内置对照样本库（8 个，随仓库分发）----
 !data/samples/
