@@ -40,13 +40,17 @@ jobs:
       - name: 安装测试依赖
         # 说明：CI 不安装 mediapipe（体积大且依赖系统图形库），
         # 视觉模块对缺失依赖已做降级处理；MediaPipe 真实推理由云端部署环境验证。
+        # 依赖清单从 requirements.txt 过滤派生，避免手工清单与 requirements.txt 漂移：
+        #   - mediapipe：体积大 + 需要系统图形库，CI 不装
+        #   - pysqlite3-binary：linux 专用，CI 的 ubuntu-latest 自带可用 sqlite，无需单独装
+        # 注意：不要改成在 requirements.txt 里加 `sys_platform != 'linux'` 的环境标记——
+        # Dockerfile 是 `COPY requirements.txt` + `pip install -r requirements.txt`（linux 基础镜像），
+        # 那样会让生产镜像也跳过 mediapipe（物理破防全量降级）而 CI 全绿，是更危险的漂移。
         run: |
           python -m pip install --upgrade pip
-          # 与 requirements.txt 保持一致（CI 不装 mediapipe：体积大且依赖图形库）
-          pip install numpy scipy reportlab pillow "opencv-python-headless<5" \
-                      chromadb langgraph fastmcp openai requests pytest \
-                      fastapi uvicorn python-multipart httpx psutil \
-                      sqlalchemy "psycopg[binary]" feedparser trafilatura
+          grep -vE '^\s*(mediapipe|pysqlite3-binary)' requirements.txt > /tmp/req-ci.txt
+          cat /tmp/req-ci.txt
+          pip install -r /tmp/req-ci.txt pytest
       - name: 运行测试
         run: python -m pytest tests -q
 

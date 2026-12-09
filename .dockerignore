@@ -63,3 +63,7 @@ Thumbs.db
 
 # ---- 运行时数据库（挂载宿主 data/，不打进镜像）----
 data/poxiang.db
+
+# ---- 运行时状态与验收产物（Dockerfile 是 COPY data/，这几样每轮都变，不打进镜像）----
+data/harvest_state.json
+data/last_verify_report.json
