@@ -99,8 +99,14 @@ const harvestStatusText = computed(() => {
 function sourceText(source) {
   const raw = String(source || "");
   const key = raw.startsWith("web:") ? raw.slice(4) : raw;
-  const map = { bing: "bing 新闻", chinanews: "中新网", "12321": "12321" };
+  const map = { bing: "bing 新闻", chinanews: "中新网", jcrb: "正义网", "12321": "12321" };
   return map[key] || key || "未知来源";
+}
+
+// 只有真正可点的 http(s) 链接才渲染 <a>：历史条目没有 url 字段，脏数据里也可能出现
+// ""/"#"/javascript: 之类值，用真值判断会把它们渲染成点了没反应的空链接。
+function isHttpUrl(u) {
+  return /^https?:\/\/\S+$/i.test(String(u || "").trim());
 }
 
 async function loadHarvestStatus() {
@@ -145,6 +151,7 @@ async function runHarvest() {
     const skippedBits = [];
     if (skipped.nocategory) skippedBits.push(`${skipped.nocategory} 条因无法归类`);
     if (skipped.nobody) skippedBits.push(`${skipped.nobody} 条因无正文`);
+    if (skipped.visual) skippedBits.push(`${skipped.visual} 条图解/视频稿未抓正文`);
     if (skippedBits.length) msg += `，另有 ${skippedBits.join(" / ")}被跳过`;
     harvestMsg.value = msg;
     await Promise.all([loadRecent(), loadCleaning(), refresh(), loadHarvestStatus()]);
@@ -668,7 +675,17 @@ onMounted(() => {
       <p v-else-if="entriesLoading" class="dim" style="margin: 8px 0 0">加载中…</p>
       <div v-else-if="entries && entries.items && entries.items.length" class="entry-list">
         <div v-for="entry in entries.items" :key="entry.id" class="entry-row">
-          <span class="e-title" :title="entry.title || entry.scene">{{ entry.title || entry.scene || entry.id }}</span>
+          <a
+            v-if="isHttpUrl(entry.url)"
+            class="e-title e-title-link"
+            :href="entry.url"
+            target="_blank"
+            rel="noopener"
+            :title="entry.title || entry.scene"
+          >{{ entry.title || entry.scene || entry.id }}</a>
+          <span v-else class="e-title" :title="entry.title || entry.scene">
+            {{ entry.title || entry.scene || entry.id }}
+          </span>
           <span class="tag">{{ entry.category || "未分类" }}</span>
           <span class="tag" :class="sourceTone(entry.source)">{{ sourceKindLabel(entry.source) }}</span>
           <span class="tag" :class="riskTone(entry.risk_level)">{{ riskLabel(entry.risk_level) }}</span>
@@ -746,7 +763,7 @@ onMounted(() => {
     <div v-if="harvestItems.length" class="harvest-detail">
       <div v-for="(item, i) in harvestItems" :key="i" class="harvest-item">
         <a
-          v-if="item.url"
+          v-if="isHttpUrl(item.url)"
           class="h-title"
           :href="item.url"
           target="_blank"
@@ -1071,6 +1088,14 @@ onMounted(() => {
   overflow-wrap: anywhere;
   font-size: 12.5px;
   color: var(--text);
+}
+
+.e-title-link {
+  text-decoration: none;
+}
+
+.e-title-link:hover {
+  color: var(--cyan);
 }
 
 .src-web {

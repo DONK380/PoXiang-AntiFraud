@@ -1195,6 +1195,8 @@ def kb_entries(
             "category": str(entry.get("category", "")),
             "source": str(entry.get("source", "")),
             "risk_level": str(entry.get("risk_level") or entry.get("risk") or "medium"),
+            # 历史条目大多没有 url（153/158），前端按 isHttpUrl 判断，空串不会渲染成空链接
+            "url": str(entry.get("url") or ""),
         }
         for entry in picked[:limit]
     ]
