@@ -332,6 +332,10 @@ def search_bing_news(query: str, limit: int = 8) -> Optional[List[Dict[str, str]
     2. 关键词太窄（如「AI换脸 诈骗」）时 RSS 合法但 0 条目。
     两种情况都写进 ``BING_DIAG``，由 harvest 汇总成 ``sources.bing`` 返回给前端。
     """
+    if feedparser is None:
+        # 依赖缺失必须显式报出来：软导入若直接落到解析分支，会被误记成「该关键词 0 条结果」
+        _record_bing(query, False, "no_dependency", "未安装 feedparser，无法解析 RSS", 0)
+        return None
     try:
         resp = _get(BING_NEWS, {"q": query, "format": "rss"})
     except Exception as exc:
@@ -361,6 +365,8 @@ def search_bing_news(query: str, limit: int = 8) -> Optional[List[Dict[str, str]
 
 def fetch_chinanews_fz(limit: int = 8) -> Optional[List[Dict[str, str]]]:
     """中国新闻网·法治 RSS：长期源，固定 URL。只收与反诈相关的条目。"""
+    if feedparser is None:  # 同 Bing：缺依赖时不要伪装成「0 条相关」
+        return None
     try:
         resp = _get(CHINANEWS_FZ)
     except Exception:

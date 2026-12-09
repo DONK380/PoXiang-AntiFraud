@@ -163,6 +163,32 @@ def test_黑名单过滤刑辩律师软文(monkeypatch):
     assert not any("辩护" in title or "不起诉" in title for title in titles), "律师软文未被过滤：{}".format(titles)
 
 
+def test_未安装feedparser时诊断指向依赖缺失(monkeypatch):
+    """软导入不能把「缺依赖」伪装成「该关键词 0 条结果」。
+
+    CI 上踩过这个坑：feedparser 没装，BING_DIAG 记成 kind=empty / 「RSS 有效但该关键词
+    0 条结果」，看日志的人会去查 RSS 格式，实际是依赖没装。
+    """
+    rss = _rss(
+        "<item>"
+        "<title>客服要求共享屏幕实施退款诈骗</title>"
+        "<link>https://news.example.com/a</link>"
+        "<description>骗子冒充客服引导共享屏幕转账</description>"
+        "</item>"
+    )
+    monkeypatch.setattr(harvest_kb, "feedparser", None)
+    monkeypatch.setattr(harvest_kb, "_get", lambda url, params=None, retries=2: _FakeResponse(rss))
+    monkeypatch.setattr(
+        harvest_kb, "BING_DIAG", {"ok": False, "kind": "", "reason": "", "queries": {}}
+    )
+
+    assert harvest_kb.search_bing_news("反诈", limit=5) is None
+    diag = harvest_kb.BING_DIAG["queries"]["反诈"]
+    assert diag["kind"] == "no_dependency", "缺依赖应记 no_dependency，实际 {}".format(diag["kind"])
+    assert "feedparser" in diag["reason"]
+    assert harvest_kb.fetch_chinanews_fz(limit=5) is None
+
+
 # ---------------------------------------------------------------------------
 # 6. 抓不到不造假（最重要）
 # ---------------------------------------------------------------------------
