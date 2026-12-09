@@ -78,8 +78,30 @@ ARTICLE_BUDGET_S = 20.0
 
 # 12321 预警：列表页只有标题，正文必须再打详情页；抽不到正文（【图解】类）就跳过该条
 WARN_12321_BUDGET_S = 20.0
-WARN_12321_MAX_PAGES = 6  # 只翻最前面几篇详情页：列表页条目常有重复/图解稿，全翻太慢
+WARN_12321_MAX_PAGES = 10  # 只翻最前面几篇详情页：列表页条目常有重复/图解稿，全翻太慢
 MIN_BODY_LEN = 100  # 短于这个长度视为「没有正文」，宁可丢弃也不拿标题凑条目
+
+# 纯图片/视频稿：正文是图或播放器，详情页的 div.textCon 是空的，打请求纯属浪费。
+# 标题命中这些词就直接跳过，不占详情页次数、也不占抓取时限。
+# 注意「视频」是宽词：文字稿标题里也常有「视频诈骗/视频通话」，只收明确的视频稿标记。
+WARN_12321_VISUAL_HINTS = ("【图解】", "图解", "【视频】", "视频：", "微视频", "图集")
+
+# 正文已经够长（详情页全文）就不要再抓一遍：既省一次请求，也避免走代理空等超时。
+ENOUGH_BODY_LEN = 800
+
+# 正义网·法治频道：固定 URL 的备用源，Bing 抽风时补量。
+# 实测列表 10 条/页，前三页去重 24 条、反诈相关约 37.5%，正文 2000+ 字深度稿。
+# 该站直连比走代理快一个数量级（1324ms → 285ms）且走代理会 read timeout，
+# 所以它的请求走 _get_direct（trust_env=False），不复用 _get() 的代理分支。
+JCRB_FZ = "https://www.jcrb.com/fz/"
+JCRB_MAX_PAGES = 3  # 列表页翻页深度（1 个主列表 + index_1/index_2）
+JCRB_DETAIL_MAX = 8  # 单次最多抓几篇详情页正文，防止异常情况下打爆站点
+JCRB_TIMEOUT_S = 8.0
+JCRB_BUDGET_S = 25.0
+# 列表条目链接形如 ./202612/t20261208_1070210.html，日期就藏在文件名里
+_JCRB_ITEM_RE = re.compile(
+    r'<a[^>]*href="([^"]*t(20\d{2})(\d{2})(\d{2})_\d+\.html)"[^>]*>(.*?)</a>', re.I | re.S
+)
 
 CATEGORY_RULES = [
     ("AI换脸与拟声冒充", ["换脸", "拟声", "AI换脸", "数字人", "合成", "视频会议"]),
@@ -125,7 +147,7 @@ CHINANEWS_FZ = "https://www.chinanews.com.cn/rss/fz.xml"
 WARN_12321 = "https://www.12321.cn/warn"
 
 # 源标识顺序
-SOURCE_CHAIN = ["bing", "chinanews", "12321"]
+SOURCE_CHAIN = ["bing", "chinanews", "jcrb", "12321"]
 
 # 泛词 query 会混进「刑辩律师软文」，按关键词剔除（「委托」不列，避免误杀「受害人委托他人转账」类合法新闻）
 BLACKLIST = ["律师", "辩护", "不起诉", "律所"]
@@ -136,11 +158,22 @@ CASE_HINTS = (
     "案例", "抓获", "获刑", "判刑", "被骗", "损失", "挽损", "追回",
     "预警", "劝阻", "作案", "嫌疑人", "团伙", "立案", "侦破", "破获", "涉案", "判决",
     "警方", "拦下", "非法集资", "诱导投资", "虚假",
+    # 预警通报常用「警惕/提醒/防范 + 假冒/冒充不法分子」的写法，正文常不含「案例/被骗」，
+    # 旧词表会把「警惕不法分子假冒国家数据集团名义实施诈骗」这类真通报判成 case=0 误杀。
+    "警惕", "假冒", "冒充", "防范", "不法分子", "提醒",
+    # 深度法治稿（正义网）常用「骗局/受骗/打掉/敲诈」而不是「被骗/破获」：
+    # 「当骗局混进大学生活」「注定违约骗局坑害121名货运司机」「打掉一个涉恶势力组织」都要放过。
+    "骗局", "受骗", "打掉", "敲诈",
 )
 PROMO_HINTS = (
     "宣传", "筑牢", "防线", "守护", "公约", "手册", "讲座", "进社区", "进校园",
     "活动", "启动", "部署", "培训", "签约", "共建", "前哨", "温度", "常态化", "自律",
 )
+# 「宣传」是宣传稿最强的信号词（真实的案件报道几乎不会写它），单独按 2 分计：
+# 否则补进「骗局」后，「反诈宣传月启动 提醒市民警惕各类骗局」(case=3) 会被放过。
+# 不采用「命中案件词 >= 2 才收」的写法：会把只含单个案件词的真稿重新误杀
+# （「当骗局混进大学生活」「注定违约骗局坑害121名货运司机」都只有 1 个案件词）。
+PROMO_WEIGHTS = {"宣传": 2}
 
 
 def _case_decision(doc: Dict[str, str]) -> tuple:
@@ -153,7 +186,7 @@ def _case_decision(doc: Dict[str, str]) -> tuple:
         return True, "12321 反诈专项源豁免"
     text = _clean(doc.get("title")) + " " + _clean(doc.get("body"))
     hits_case = sum(1 for word in CASE_HINTS if word in text)
-    hits_promo = sum(1 for word in PROMO_HINTS if word in text)
+    hits_promo = sum(PROMO_WEIGHTS.get(word, 1) for word in PROMO_HINTS if word in text)
     if hits_case == 0:
         return False, "无案件词(case=0,promo={})".format(hits_promo)
     if hits_promo >= hits_case:
@@ -217,6 +250,30 @@ def _get(url: str, params: Optional[Dict[str, str]] = None, retries: int = 2):
         except Exception as exc:  # 网络抖动重试
             last_exc = exc
             time.sleep(0.5)
+    raise last_exc if last_exc else RuntimeError("request failed")
+
+
+def _get_direct(url: str, retries: int = 1, timeout: float = 8.0):
+    """**直连** GET（``trust_env=False``），不走环境变量里的代理。
+
+    国内政务/新闻站（正义网、光明网、法治日报）直连比走代理快一个数量级，
+    走代理还会 read timeout（实测 12-24s）。所以备用源必须绕开 ``_get()`` 的代理分支。
+    """
+    import httpx
+
+    last_exc: Optional[Exception] = None
+    for _ in range(retries + 1):
+        try:
+            with httpx.Client(
+                trust_env=False,
+                timeout=httpx.Timeout(connect=5.0, read=timeout, write=5.0, pool=5.0),
+                follow_redirects=True,
+                headers=_HEADERS,
+            ) as client:
+                return client.get(url)
+        except Exception as exc:
+            last_exc = exc
+            time.sleep(0.3)
     raise last_exc if last_exc else RuntimeError("request failed")
 
 
@@ -387,6 +444,87 @@ def fetch_chinanews_fz(limit: int = 8) -> Optional[List[Dict[str, str]]]:
     return docs or None
 
 
+def _jcrb_list_urls(pages: int) -> List[str]:
+    """正义网法治频道的列表页地址：``/fz/`` 是第一页，``index_1.html``…是后续页。"""
+    urls = [JCRB_FZ]
+    urls.extend("{}index_{}.html".format(JCRB_FZ, i) for i in range(1, max(1, pages)))
+    return urls[: max(1, pages)]
+
+
+def fetch_jcrb_body(url: str, timeout: float = JCRB_TIMEOUT_S) -> str:
+    """抓正义网详情页正文（直连 + trafilatura）；失败返回空串。"""
+    if trafilatura is None or not str(url or "").startswith(("http://", "https://")):
+        return ""
+    try:
+        resp = _get_direct(url, timeout=timeout)
+    except Exception:
+        return ""
+    if resp.status_code != 200:
+        return ""
+    try:
+        text = trafilatura.extract(
+            _decode(resp),
+            include_comments=False,
+            include_tables=False,
+            favor_recall=True,
+        ) or ""
+    except Exception:
+        return ""
+    return _strip_leading_nav(text)
+
+
+def fetch_jcrb(limit: int = 8) -> Optional[List[Dict[str, str]]]:
+    """正义网·法治频道（``web:jcrb``）：固定 URL 的备用源，Bing 抽风时补采集量。
+
+    列表页 10 条/页，置顶 3 条会在每页重复出现，**必须按 url 去重**；
+    日期藏在 href 里（``t20261208_1070210.html``），正文用 trafilatura 抽。
+    先按标题做反诈相关性筛选，命中才打详情页 —— 列表页只 ~37.5% 与诈骗直接相关，
+    对无关的法律新闻发详情页请求纯属浪费。
+    """
+    started = time.time()
+    deadline = started + JCRB_BUDGET_S
+    titles: List[Tuple[str, str, str]] = []  # (title, url, published)
+    seen = set()
+    for page_url in _jcrb_list_urls(JCRB_MAX_PAGES):
+        if time.time() >= deadline:
+            break
+        try:
+            resp = _get_direct(page_url)
+        except Exception:
+            continue
+        if resp.status_code != 200:
+            continue
+        for match in _JCRB_ITEM_RE.finditer(_decode(resp)):
+            href, year, month, day, inner = match.groups()[:5]
+            title = _strip_tags(inner)
+            url = urljoin(page_url, _html.unescape(href.strip()))
+            if not title or url in seen or "/aboutus/" in url:
+                continue
+            seen.add(url)
+            titles.append((title[:120], url, "{}-{}-{}".format(year, month, day)))
+
+    if not titles:
+        return None
+    picks = [item for item in titles if any(hint in item[0] for hint in FRAUD_HINTS)]
+    docs: List[Dict[str, str]] = []
+    for title, url, published in picks[: min(limit, JCRB_DETAIL_MAX)]:
+        if time.time() >= deadline:  # 总时限到了就停，已拿到的照常返回
+            break
+        body = fetch_jcrb_body(url)
+        if len(body) < MIN_BODY_LEN:  # 抽不到正文宁可丢弃，不拿标题凑条目
+            continue
+        docs.append(
+            {
+                "title": title,
+                "body": body[:1200],
+                "source": "web:jcrb",
+                "url": url,
+                "published": published,
+            }
+        )
+    return docs or None
+
+
 def _extract_text_con(page: str) -> str:
     """从 12321 详情页取正文容器 ``div.textCon``；【图解】类文章该容器为空，返回空串。
 
@@ -452,21 +590,29 @@ def fetch_12321_body(url: str, timeout: int = ARTICLE_TIMEOUT_S) -> str:
     return _strip_leading_nav(_extract_text_con(_decode(resp)))
 
 
-def fetch_12321_warn(limit: int = 8) -> Tuple[List[Dict[str, str]], int]:
+def _is_visual_title(title: str) -> bool:
+    """纯图片/视频稿（【图解】/视频/图集）：详情页没有文字正文，不必发请求。"""
+    text = str(title or "")
+    return any(hint in text for hint in WARN_12321_VISUAL_HINTS)
+
+
+def fetch_12321_warn(limit: int = 8) -> Tuple[List[Dict[str, str]], int, int]:
     """12321 举报中心·预警：列表页取标题+链接，再逐条打详情页取正文。
 
     列表页文章标题在 ``<a>`` 的 title 属性里（内文是缩略图），正文只在详情页的
     ``div.textCon`` 里。抽不到正文、或正文短于 ``MIN_BODY_LEN`` 的条目**直接丢弃**
     （【图解】类文章正文是图片），绝不用标题硬凑条目。
+    标题命中 ``WARN_12321_VISUAL_HINTS`` 的图解/视频稿在发请求前就跳过，省一次往返。
 
-    返回 ``(合格条目, 实际抓取的详情页数)``，后者用于汇报「有标题但抽不到正文」而跳过的条数。
+    返回 ``(合格条目, 实际抓取的详情页数, 因图解/视频跳过数)``，后两者用于汇报
+    「有标题但抽不到正文 / 不值得抓」而跳过的条数。
     """
     try:
         resp = _get(WARN_12321)
     except Exception:
-        return [], 0
+        return [], 0, 0
     if resp.status_code != 200:
-        return [], 0
+        return [], 0, 0
     page = _decode(resp)
 
     titles: List[Tuple[str, str]] = []
@@ -475,6 +621,9 @@ def fetch_12321_warn(limit: int = 8) -> Tuple[List[Dict[str, str]], int]:
         r'<a\b[^>]*?href="([^"]*?aid=[^"]*?)"[^>]*?title="([^"]+)"',
         re.I,
     )
+    # 标题池要够深：图解稿被跳过但不占详情页配额，却仍占标题名额，所以标题池按
+    # 「详情页深度 + 预筛词表宽度」收，才能真的翻到 WARN_12321_MAX_PAGES 篇详情页。
+    title_cap = max(limit, WARN_12321_MAX_PAGES + len(WARN_12321_VISUAL_HINTS))
     for href, raw_title in pattern.findall(page):
         title = _clean(_html.unescape(raw_title))
         if not title:
@@ -484,15 +633,21 @@ def fetch_12321_warn(limit: int = 8) -> Tuple[List[Dict[str, str]], int]:
             continue
         seen_urls.add(url)
         titles.append((title[:120], url))
-        if len(titles) >= limit:
+        if len(titles) >= title_cap:
             break
 
     deadline = time.time() + WARN_12321_BUDGET_S
     docs: List[Dict[str, str]] = []
     attempted = 0
-    for title, url in titles[:WARN_12321_MAX_PAGES]:
+    skipped_visual = 0
+    for title, url in titles:
+        if attempted >= WARN_12321_MAX_PAGES:  # 只翻最前面这几篇详情页
+            break
         if time.time() >= deadline:  # 总时限到了就停，已拿到的照常返回
             break
+        if _is_visual_title(title):
+            skipped_visual += 1
+            continue
         attempted += 1
         body = fetch_12321_body(url)
         if len(body) < MIN_BODY_LEN:
@@ -506,7 +661,7 @@ def fetch_12321_warn(limit: int = 8) -> Tuple[List[Dict[str, str]], int]:
                 "published": "",
             }
         )
-    return docs, attempted
+    return docs, attempted, skipped_visual
 
 
 def _clean(text: Any) -> str:
@@ -590,6 +745,8 @@ def _enrich_bodies(docs: List[Dict[str, str]]) -> Tuple[int, int, int]:
         url = str(doc.get("url") or "")
         if not url.startswith(("http://", "https://")):
             continue
+        if len(doc.get("body") or "") >= ENOUGH_BODY_LEN:
+            continue  # 已经是详情页全文（正义网/12321），再抓一遍既浪费又可能走代理空等
         tried += 1
         # 单篇超时也不许越过总预算：剩余时间不足时按剩余时间抓
         remaining = max(3.0, deadline - time.time())
@@ -903,17 +1060,21 @@ def _next_id(entries: List[Dict[str, Any]]) -> int:
     return max_no + 1
 
 
-def _split_source_result(result: Any) -> Tuple[Optional[List[Dict[str, str]]], int]:
-    """把各源返回值统一成 ``(合格条目, 原始条目数)``。
+def _split_source_result(result: Any) -> Tuple[Optional[List[Dict[str, str]]], int, int]:
+    """把各源返回值统一成 ``(合格条目, 原始条目数, 视觉稿跳过数)``。
 
-    多数源返回条目列表；12321 要额外打详情页取正文，因此返回 ``(docs, 列表页标题数)``，
-    以便汇报「抓到但没正文」而跳过的条数。``None`` / 空列表视为 0 条。
+    多数源返回条目列表；12321 要额外打详情页取正文，因此返回
+    ``(docs, 详情页请求数, 图解/视频跳过数)``，以便汇报「抓到但没正文」与
+    「不值得抓（纯图片/视频）」而跳过的条数。``None`` / 空列表视为 0 条。
     """
+    if isinstance(result, tuple) and len(result) == 3:
+        docs, raw, visual = result
+        return (docs or None), int(raw or 0), int(visual or 0)
     if isinstance(result, tuple) and len(result) == 2:
         docs, raw = result
-        return (docs or None), int(raw or 0)
+        return (docs or None), int(raw or 0), 0
     items = list(result or [])
-    return (items or None), len(items)
+    return (items or None), len(items), 0
 
 
 def harvest(
@@ -947,6 +1108,7 @@ def harvest(
     seen_titles = set()
     warn_raw = 0  # 12321 实际抓取的详情页数（用于汇报「抓到但没正文」而跳过的条数）
     skipped_no_body = 0
+    skipped_visual = 0  # 12321 列表页里标题就是【图解】/视频的条目：不发请求直接跳过
     attempted_sources = set()
     for name in SOURCE_CHAIN:
         if name == "bing":
@@ -960,15 +1122,18 @@ def harvest(
             result = docs
         elif name == "chinanews":
             result = fetch_chinanews_fz(limit)
+        elif name == "jcrb":
+            result = fetch_jcrb(limit)
         elif name == "12321":
             result = fetch_12321_warn(limit)
         else:
             result = None
 
         attempted_sources.add(name)
-        docs, raw = _split_source_result(result)
+        docs, raw, visual = _split_source_result(result)
         if name == "12321":
             warn_raw = raw
+            skipped_visual = visual
             skipped_no_body = max(0, raw - len(docs or []))
         if not docs:
             continue
@@ -1026,10 +1191,15 @@ def harvest(
             "ok": any(entry.startswith("web:chinanews:") and not entry.endswith(":0") for entry in chain),
             "items": sum(1 for item in candidates if str(item.get("source", "")) == "web:chinanews"),
         },
+        "jcrb": {
+            "ok": any(entry.startswith("web:jcrb:") and not entry.endswith(":0") for entry in chain),
+            "items": sum(1 for item in candidates if str(item.get("source", "")) == "web:jcrb"),
+        },
         "12321": {
             "ok": bool(warn_raw) and skipped_no_body < warn_raw,
             "reason": "" if warn_raw and skipped_no_body < warn_raw else "详情页无正文，全部跳过",
             "pages": warn_raw,
+            "skipped_visual": skipped_visual,
             "items": sum(1 for item in candidates if str(item.get("source", "")) == "web:12321"),
         },
     }
@@ -1200,9 +1370,14 @@ def harvest(
         "article_ok": article_ok,
         "article_ms": article_ms,
         # 跳过明细（不进 items）：前端用它解释「抓了 N 条为什么只入库 M 条」
-        "skipped": {"nocategory": skipped_nocategory, "nobody": skipped_no_body},
+        "skipped": {
+            "nocategory": skipped_nocategory,
+            "nobody": skipped_no_body,
+            "visual": skipped_visual,
+        },
         "skipped_no_body": skipped_no_body,
         "skipped_nocategory": skipped_nocategory,
+        "skipped_visual": skipped_visual,
         "db_inserted": db_inserted,
         "rag_added": rag_added,
         "total": len(entries),

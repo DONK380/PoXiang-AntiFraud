@@ -198,6 +198,7 @@ def test_harvest抓不到就返回0条_不用模板补齐(monkeypatch):
     """三个源全挂时必须 ``inserted == 0`` 且 ``items == []``——不许用模板造条目凑数。"""
     monkeypatch.setattr(harvest_kb, "search_bing_news", lambda query, limit=8: None)
     monkeypatch.setattr(harvest_kb, "fetch_chinanews_fz", lambda limit=8: None)
+    monkeypatch.setattr(harvest_kb, "fetch_jcrb", lambda limit=8: None)
     monkeypatch.setattr(harvest_kb, "fetch_12321_warn", lambda limit=8: None)
 
     result = harvest_kb.harvest(limit=3, write_json=False, write_db=False, refresh_rag=False)
@@ -224,3 +225,156 @@ def test_泛词转账不再单独决定分类():
     """「转账」已从冒充老板词表里去掉，单靠泛词不该把内容判成财务转账类。"""
     assert harvest_kb._category_of("老板要求立刻转账") == "冒充老板与财务转账"
     assert harvest_kb._category_of("转账") != "冒充老板与财务转账"
+
+
+# ---------------------------------------------------------------------------
+# 附：案例过滤词表（真实预警通报不能误杀，宣传稿仍要拦住）
+# ---------------------------------------------------------------------------
+
+
+def test_警惕假冒类真实通报不被误杀():
+    """官方预警通报常写「警惕不法分子假冒/冒充…实施诈骗」，正文没有「案例/被骗」。
+
+    旧词表只认「案例/被骗/抓获…」，这类真通报命中 case=0 被整条丢掉；
+    放宽词表后宣传稿（筑牢防线/守护钱袋子/进社区）仍然必须被拦住。
+    """
+    alert = {
+        "title": "警惕不法分子假冒国家数据集团名义实施诈骗",
+        "body": "近期有不法分子冒充该集团客服，诱导受害人下载 App 并转账。",
+        "source": "web:bing",
+    }
+    assert harvest_kb._is_case(alert) is True, "真实预警通报被误杀：{}".format(
+        harvest_kb._case_decision(alert)
+    )
+
+    promo = {
+        "title": "筑牢反诈防线 守护群众钱袋子",
+        "body": "各地开展反诈宣传进社区活动，签署自律公约。",
+        "source": "web:bing",
+    }
+    assert harvest_kb._is_case(promo) is False, "宣传稿被放进了案例库：{}".format(
+        harvest_kb._case_decision(promo)
+    )
+
+
+# ---------------------------------------------------------------------------
+# 附：12321 图解/视频稿在发请求前就跳过
+# ---------------------------------------------------------------------------
+
+
+def test_12321图解类标题不发详情页请求(monkeypatch):
+    """【图解】/视频类稿件正文是图片，标题命中就该跳过，省掉一次详情页往返。"""
+    page = (
+        '<a href="/arc?aid=12158.html" title="【图解】反诈十问">x</a>'
+        '<a href="/arc?aid=12159.html" title="警惕不法分子假冒客服实施诈骗">y</a>'
+    )
+    fetched_urls = []
+
+    def _fake_body(url, timeout=10):
+        fetched_urls.append(url)
+        return "反" * 300
+
+    monkeypatch.setattr(harvest_kb, "_get", lambda url, params=None, retries=2: _FakeResponse(page.encode("utf-8")))
+    monkeypatch.setattr(harvest_kb, "fetch_12321_body", _fake_body)
+
+    docs, attempted, skipped_visual = harvest_kb.fetch_12321_warn(limit=8)
+
+    assert skipped_visual == 1, "图解稿未被预筛跳过，实际 {}".format(skipped_visual)
+    assert attempted == 1, "只该为 1 条非图解稿发请求，实际 {}".format(attempted)
+    assert len(fetched_urls) == 1, "详情页请求数 {}，应只发 1 次".format(len(fetched_urls))
+    assert len(docs) == 1
+    assert "图解" not in docs[0]["title"]
+
+
+def test_12321纯视频文字标题不算视觉稿(monkeypatch):
+    """「视频」是宽词：标题里写「视频诈骗/视频通话」的是文字稿，不该被当成视频稿跳过。
+
+    只有明确的视频稿标记（【视频】/视频：/微视频）与图解类才预筛。
+    """
+    page = (
+        '<a href="/arc?aid=12160.html" title="警惕视频诈骗新套路">x</a>'
+        '<a href="/arc?aid=12161.html" title="【图解】反诈十问">y</a>'
+    )
+    fetched_urls = []
+
+    def _fake_body(url, timeout=10):
+        fetched_urls.append(url)
+        return "反" * 300
+
+    monkeypatch.setattr(harvest_kb, "_get", lambda url, params=None, retries=2: _FakeResponse(page.encode("utf-8")))
+    monkeypatch.setattr(harvest_kb, "fetch_12321_body", _fake_body)
+
+    docs, attempted, skipped_visual = harvest_kb.fetch_12321_warn(limit=8)
+
+    assert harvest_kb._is_visual_title("警惕视频诈骗新套路") is False, "「视频」二字把文字稿判成视觉稿了"
+    assert harvest_kb._is_visual_title("【图解】反诈十问") is True
+    assert skipped_visual == 1, "只该跳过【图解】那 1 条，实际 {}".format(skipped_visual)
+    assert attempted == 1 and len(fetched_urls) == 1, "含「视频」的文字稿应正常抓详情页"
+    assert docs and "视频诈骗" in docs[0]["title"]
+
+
+# ---------------------------------------------------------------------------
+# 附：正义网（web:jcrb）备用源——词表放宽后深度稿不被误杀、宣传稿仍被拦
+# ---------------------------------------------------------------------------
+
+
+def test_正义网深度稿的骗局受骗打掉敲诈不被误杀():
+    """正义网 2000 字深度稿标题常只含「骗局/受骗/打掉/敲诈」，旧词表（被骗/破获）会整条丢掉。"""
+    titles = [
+        "「高收益」网课盯上老年人，维权谨防二次受骗",
+        "当骗局「混进」大学生活，高校师生如何应对",
+        "「注定违约」骗局坑害121名货运司机",
+        "揭开「环保监督」敲诈黑幕 山东德州打掉一个涉恶势力组织",
+    ]
+    for title in titles:
+        doc = {"title": title, "body": "", "source": "web:jcrb"}
+        assert harvest_kb._is_case(doc) is True, "深度稿被误杀：{} -> {}".format(
+            title, harvest_kb._case_decision(doc)
+        )
+
+
+def test_补词后宣传稿仍被拦住():
+    """补进「骗局」后宣传稿最容易漏：「反诈宣传月启动 提醒市民警惕各类骗局」case=3。
+
+    「宣传」按 2 分加权后必须仍判为宣传稿；不能用「案件词 >= 2 才收」，那会把
+    上面只含单个案件词的真深度稿重新误杀。
+    """
+    promo = {"title": "反诈宣传月启动 提醒市民警惕各类骗局", "body": "", "source": "web:jcrb"}
+    assert harvest_kb._is_case(promo) is False, "宣传稿被放过：{}".format(harvest_kb._case_decision(promo))
+
+    for title in ("筑牢反诈防线 守护群众钱袋子", "反诈宣传进社区 提醒老人防范诈骗"):
+        doc = {"title": title, "body": "", "source": "web:bing"}
+        assert harvest_kb._is_case(doc) is False, "宣传稿被放过：{}".format(title)
+
+
+def test_正义网列表解析_置顶稿按url去重且跳过非反诈稿(monkeypatch):
+    """列表页置顶稿在三页重复出现，必须按 url 去重；标题与反诈无关的不打详情页。"""
+    page = (
+        '<a href="./202612/t20261209_1071311.html" target="_blank">购买列管药品制贩“上头电子烟” 两人被判刑</a>'
+        '<a href="./202612/t20261209_1071311.html" target="_blank"><img src="./x.jpg" /></a>'
+        '<a href="./202612/t20261208_1069979.html" target="_blank">千万收益骗局！AI包装的虚假理财平台如何步步设局？</a>'
+        '<a href="/aboutus/202606/t20260624_840560.html" target="_blank">联系我们</a>'
+        '<a href="./202612/t20261208_1070210.html" target="_blank">犯罪团伙把百粉账号吹捧成“大网红”专钓老年人</a>'
+    )
+    body_calls = []
+
+    def _fake_body(url, timeout=8.0):
+        body_calls.append(url)
+        return "反" * 400
+
+    monkeypatch.setattr(
+        harvest_kb, "_get_direct", lambda url, retries=1, timeout=8.0: _FakeResponse(page.encode("utf-8"))
+    )
+    monkeypatch.setattr(harvest_kb, "fetch_jcrb_body", _fake_body)
+
+    docs = harvest_kb.fetch_jcrb(limit=8)
+
+    assert docs is not None
+    # 同 url 的两个 <a> 只算一条；「联系我们」被剔除；两条与反诈无关的标题不发详情页
+    assert len(docs) == 1, "解析出 {} 条：{}".format(len(docs), [d["title"] for d in docs])
+    assert docs[0]["url"] == "https://www.jcrb.com/fz/202612/t20261208_1069979.html"
+    assert docs[0]["published"] == "2026-12-08", "日期未从 href 解析出来：{}".format(docs[0]["published"])
+    assert docs[0]["source"] == "web:jcrb"
+    assert len(body_calls) == 1, "只有 1 条命中 FRAUD_HINTS 的稿子该打详情页，实际 {}".format(len(body_calls))
+
+
