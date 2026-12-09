@@ -22,6 +22,10 @@ from typing import Callable, Optional, Union
 
 import numpy as np
 
+# 临时文件统一落项目内 data/tmp/，绝不写系统盘
+_TMP_DIR = Path(__file__).resolve().parents[2] / "data" / "tmp"
+_TMP_DIR.mkdir(parents=True, exist_ok=True)
+
 # MediaPipe / LiteRT 默认会向 stderr 打印大量 INFO，压低日志级别避免污染 Streamlit 控制台
 os.environ.setdefault("GLOG_minloglevel", "2")
 os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
@@ -201,7 +205,7 @@ def _materialize(source: Union[str, Path, bytes, bytearray]) -> tuple:
     if isinstance(source, (bytes, bytearray)):
         if not source:
             raise PhysicalCheckError("视频内容为空")
-        tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".mp4")
+        tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".mp4", dir=str(_TMP_DIR))
         tmp.write(source)
         tmp.close()
         return tmp.name, True

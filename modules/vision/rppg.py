@@ -22,6 +22,10 @@ from typing import Callable, Optional, Union
 
 import numpy as np
 
+# 临时文件统一落项目内 data/tmp/，绝不写系统盘
+_TMP_DIR = Path(__file__).resolve().parents[2] / "data" / "tmp"
+_TMP_DIR.mkdir(parents=True, exist_ok=True)
+
 try:  # 依赖缺失时不让整个应用 import 失败
     import cv2
     from scipy import signal as sp_signal
@@ -178,7 +182,7 @@ def _materialize(source: Union[str, Path, bytes, bytearray]) -> tuple:
     if isinstance(source, (bytes, bytearray)):
         if not source:
             raise RppgError("视频内容为空")
-        tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".mp4")
+        tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".mp4", dir=str(_TMP_DIR))
         tmp.write(source)
         tmp.close()
         return tmp.name, True

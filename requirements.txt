@@ -10,7 +10,6 @@ openai>=1.30
 requests>=2.31
 pillow>=10.0
 httpx>=0.27
-duckduckgo-search>=6.0
 pysqlite3-binary; sys_platform == 'linux'
 
 # ---- v5.0 FastAPI 后端网关 ----

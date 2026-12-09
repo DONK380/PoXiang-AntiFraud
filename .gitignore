@@ -83,7 +83,15 @@ node_modules/
 # ---- 本地 SQLite（运行时生成）----
 data/poxiang.db
 
+# ---- 一次性迁移备份 / 运行期临时目录（保留在磁盘但不入库）----
+data/legacy/
+data/tmp/
+data/.npm-cache/
+
 # ---- 内置对照样本库（8 个，随仓库分发）----
 !data/samples/
 !data/samples/*.mp4
 !data/samples/manifest.json
+
+# ---- 已下线的 Streamlit 前端（v5.0 移除，仅本地留档）----
+/legacy/

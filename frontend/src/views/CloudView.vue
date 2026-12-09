@@ -149,6 +149,8 @@ const res = computed(() => health.value?.resources || {});
 const recent = ref([]);
 const searchQuery = ref("冒充公检法要求转账");
 const searchResults = ref([]);
+const searchMiss = ref(false);
+const searchReason = ref("");
 const searching = ref(false);
 const flywheelMsg = ref("");
 const evolving = ref(false);
@@ -190,12 +192,17 @@ async function doSearch() {
   if (!q) return;
   searching.value = true;
   flywheelMsg.value = "";
+  searchMiss.value = false;
+  searchReason.value = "";
   try {
     const res2 = await fetch(`/api/v1/kb/search?q=${encodeURIComponent(q)}&top_k=3`);
     const data = await res2.json();
     if (!res2.ok) throw new Error(data.detail || `HTTP ${res2.status}`);
     searchResults.value = data.results || [];
+    searchMiss.value = !!data.miss;
+    searchReason.value = data.reason || "";
   } catch (err) {
+    searchResults.value = [];
     flywheelMsg.value = `检索失败：${err.message}`;
   } finally {
     searching.value = false;
@@ -610,6 +617,9 @@ onMounted(() => {
             </div>
           </article>
         </div>
+        <p v-else-if="searchMiss" class="dim" style="margin-top: 12px">
+          {{ searchReason || '未命中高相关案例' }}，换个说法试试，比如「共享屏幕」「安全账户」
+        </p>
         <p v-else class="dim" style="margin-top: 12px">输入关键词检索，例如「冒充公检法」「刷单返利」</p>
 
         <div class="divider"></div>

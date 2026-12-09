@@ -61,6 +61,10 @@ if str(PROJECT_ROOT) not in sys.path:
 
 logger = logging.getLogger("poxiang.api")
 
+# 上传落盘统一放项目内 data/tmp/，绝不写系统临时目录（避免写 C 盘）
+_TMP_DIR = PROJECT_ROOT / "data" / "tmp"
+_TMP_DIR.mkdir(parents=True, exist_ok=True)
+
 FRONTEND_DIST = PROJECT_ROOT / "frontend" / "dist"
 # 演示样本优先取 data/samples（2 正常 + 6 异常的内置对照库），再退化到 assets/demo / test_samples
 _SAMPLE_CANDIDATES = (
@@ -116,7 +120,7 @@ app = FastAPI(
         "AIGC 反诈鉴伪与智能体反制的标准 API。\n\n"
         "- **生物活体**：rPPG 绿通道 + FFT 频谱，输出心率 / 信噪比 / 信号质量\n"
         "- **物理破防**：MediaPipe FaceMesh 检测侧脸、遮挡与关键点跳变\n"
-        "- **蜜罐反制**：LangGraph 状态机 + ChromaDB 320+ 条反诈话术\n"
+        "- **蜜罐反制**：LangGraph 状态机 + ChromaDB 内置反诈话术库\n"
         "- **自进化**：新套路实时沉淀进内存知识库\n\n"
         "交互式文档见 `/docs`，OpenAPI 描述见 `/openapi.json`。"
     ),
@@ -293,6 +297,9 @@ class KbEvolveResponse(BaseModel):
 class KbSearchResponse(BaseModel):
     query: str
     results: List[Dict[str, Any]] = Field(default_factory=list)
+    miss: bool = False
+    reason: str = ""
+    threshold: float = 0.0
     kb: KbStats
 
 class KbRecentResponse(BaseModel):
@@ -504,7 +511,7 @@ def _save_image_upload(upload: UploadFile) -> Path:
             status_code=415,
             detail="不支持的图片类型：{}。请上传 {}".format(suffix or "未知", " / ".join(sorted(IMAGE_SUFFIXES))),
         )
-    tmp = Path(tempfile.gettempdir()) / "poxiang-{}{}".format(uuid.uuid4().hex, suffix)
+    tmp = _TMP_DIR / "poxiang-{}{}".format(uuid.uuid4().hex, suffix)
     try:
         payload = upload.file.read(MAX_IMAGE_BYTES + 1)
         if len(payload) > MAX_IMAGE_BYTES:
@@ -528,7 +535,7 @@ def _save_upload(upload: UploadFile) -> Path:
             ),
         )
 
-    fd, tmp_name = tempfile.mkstemp(prefix="poxiang_", suffix=suffix)
+    fd, tmp_name = tempfile.mkstemp(prefix="poxiang_", suffix=suffix, dir=str(_TMP_DIR))
     size = 0
     try:
         with os.fdopen(fd, "wb") as fh:
@@ -862,8 +869,15 @@ def kb_search(
     top_k: int = Query(3, ge=1, le=10),
 ) -> KbSearchResponse:
     """供前端「知识飞轮」面板做实时检索，返回场景、话术与反制策略。"""
-    results = rag_store.get_store().search(q, top_k=top_k)
-    return KbSearchResponse(query=q, results=results, kb=_kb_stats())
+    result = rag_store.get_store().search(q, top_k=top_k)
+    return KbSearchResponse(
+        query=q,
+        results=result["results"],
+        miss=result["miss"],
+        reason=result["reason"],
+        threshold=result["threshold"],
+        kb=_kb_stats(),
+    )
 
 
 @app.get(
@@ -873,7 +887,7 @@ def kb_search(
     summary="最近沉淀条目",
 )
 def kb_recent(limit: int = Query(8, ge=1, le=50)) -> KbRecentResponse:
-    """返回最近写入知识库的条目（含 320 条基线语料），用于飞轮面板展示。"""
+    """返回最近写入知识库的条目（含内置基线语料），用于飞轮面板展示。"""
     store = rag_store.get_store()
     entries = list(getattr(store, "entries", []))
     items: List[Dict[str, Any]] = []
@@ -1016,7 +1030,7 @@ def evidence_add(payload: EvidenceAddRequest) -> Dict[str, Any]:
 def kb_web_harvest(payload: WebHarvestRequest) -> Dict[str, Any]:
     """检索 → 结构化 → 去重入库 → 热更新 RAG。
 
-    网络受限时自动降级到内置扩展池，保证演示环境不报错；
+    只采真实公开源（Bing 新闻 / 中新网 / 12321），抓不到就是 0 条，不做任何模板补齐；
     运行期只写数据库与内存索引，不回写仓库 JSON（避免容器内改代码）。
     """
     try:

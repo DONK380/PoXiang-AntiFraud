@@ -36,7 +36,12 @@ def test_健康检查_返回版本与知识库规模(client):
     body = resp.json()
     assert body["version"] == ENGINE_VERSION
     assert body["status"] in {"ok", "degraded"}
-    assert body["kb"]["documents"] >= 300, "知识库应加载 374 条语料，实际 {}".format(body["kb"]["documents"])
+    import json
+
+    expected = json.loads((PROJECT_ROOT / "data" / "antifraud_kb.json").read_text(encoding="utf-8"))["count"]
+    assert body["kb"]["documents"] == expected, "知识库条数应等于 JSON 语料实际条数 {}，实际 {}".format(
+        expected, body["kb"]["documents"]
+    )
     assert body["kb"]["categories"] == 10, "分类应为 10 类，实际 {}".format(body["kb"]["categories"])
     assert set(body["modules"]) == {"rppg", "mediapipe", "langgraph", "mcp"}
 

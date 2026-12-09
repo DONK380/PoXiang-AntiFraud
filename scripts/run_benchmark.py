@@ -27,6 +27,10 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+# 临时文件统一落项目内 data/tmp/，绝不写系统盘
+_TMP_DIR = PROJECT_ROOT / "data" / "tmp"
+_TMP_DIR.mkdir(parents=True, exist_ok=True)
+
 REAL_SAMPLES = [
     PROJECT_ROOT / "assets" / "demo" / "face_sample_12s.mp4",
     PROJECT_ROOT / "test_samples" / "face_sample_36s.mp4",
@@ -344,7 +348,7 @@ def bench_video() -> Dict[str, Any]:
     real_fp_rate = round(false_pos / len(real), 3) if real else None
 
     attacks = []
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory(dir=str(_TMP_DIR)) as tmp:
         out_dir = Path(tmp)
         src = REAL_SAMPLES[0]
         for name, path in _make_attacks(src, out_dir):
