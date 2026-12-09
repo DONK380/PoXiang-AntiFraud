@@ -2,6 +2,7 @@
 import { computed, onMounted, ref } from "vue";
 import { useRouter } from "vue-router";
 import { loadState, saveState } from "../composables/usePersist";
+import { actionsOf, bannerOf, explainImage, levelOfScore } from "../composables/verdict";
 
 const router = useRouter();
 
@@ -88,37 +89,13 @@ async function analyze() {
   }
 }
 
-const tone = computed(() => {
-  const score = result.value?.risk_score ?? 0;
-  if (score >= 60) return "bad";
-  if (score >= 30) return "warn";
-  return "ok";
-});
+const level = computed(() => levelOfScore(result.value?.risk_score));
 
-const plainTitle = computed(() => {
-  const score = result.value?.risk_score ?? 0;
-  if (score >= 60) return "这张图大概率是伪造或涉诈素材";
-  if (score >= 30) return "这张图有点问题，先别拿它当凭证";
-  return "这张图没发现明显的伪造痕迹";
-});
+const banner = computed(() => bannerOf(level.value));
 
-const plainText = computed(() => {
-  const r = result.value;
-  if (!r) return "";
-  const bits = [];
-  if (r.exif?.traces?.length) bits.push(`元数据里带着「${r.exif.traces.join("、")}」的编辑或生成痕迹`);
-  if (!r.exif?.camera) bits.push("没有相机拍摄信息");
-  if (r.ela?.block_ratio >= 5) bits.push("有一小块区域的压缩误差明显高于其他地方，像是局部改过");
-  if (r.content?.elements?.length) bits.push(r.content.elements[0]);
-  return bits.length ? bits.join("；") + "。" : "可以正常使用，但仍建议核对来源。";
-});
+const why = computed(() => explainImage(result.value));
 
-const advice = computed(() => {
-  const score = result.value?.risk_score ?? 0;
-  if (score >= 60) return "别拿它当转账凭证或身份证明；保存原图并连同对方账号一起提交平台或警方。";
-  if (score >= 30) return "先别据此转账或签约，让对方提供原始文件、换渠道核实。";
-  return "如需作为证据，建议保留原始文件与拍摄设备，不要二次压缩。";
-});
+const actions = computed(() => actionsOf(level.value));
 
 function highlightStyle(box) {
   return {
@@ -233,20 +210,40 @@ onMounted(loadSamples);
       </div>
 
       <template v-if="result">
-        <div class="verdict" :class="tone" style="margin-top: 12px">
-          <div class="v-head">
-            <span class="v-title">{{ plainTitle }}</span>
-            <span class="v-score mono">{{ result.risk_score }}</span>
-          </div>
-          <p class="v-text">{{ plainText }}</p>
-          <p class="v-advice">{{ advice }}</p>
+        <div class="vbanner" :class="banner.tone" style="margin-top: 12px">
+          <span class="vb-icon">{{ banner.icon }}</span>
+          <strong class="vb-title">{{ banner.title }}</strong>
+          <span class="vb-score">{{ result.risk_score }}</span>
+        </div>
+
+        <section class="vsec">
+          <h3>为什么这么判</h3>
+          <ul class="vpoints">
+            <li v-for="(line, i) in why" :key="i">{{ line }}</li>
+          </ul>
+        </section>
+
+        <section class="vsec">
+          <h3>现在该怎么办</h3>
+          <ol class="vactions">
+            <li v-for="(line, i) in actions" :key="i">{{ line }}</li>
+          </ol>
+        </section>
+
+        <div style="display: flex; gap: 10px; flex-wrap: wrap; margin: 14px 0">
+          <button class="btn primary" :disabled="sealing" @click="seal">
+            {{ sealing ? "固化中…" : "🧾 一键固化到司法举证" }}
+          </button>
+        </div>
+
+        <details class="vtech">
+          <summary>展开专业技术与司法存证详情</summary>
+          <div class="divider"></div>
+
           <div class="tag-row">
             <span v-for="label in result.labels" :key="label" class="tag warn">{{ label }}</span>
             <span v-if="!result.labels.length" class="tag ok">无明显异常</span>
           </div>
-        </div>
-
-        <div class="divider"></div>
 
         <h3>ELA 误差水平对比</h3>
         <p class="dim" style="font-size: 12px; margin: 4px 0 8px">
@@ -293,22 +290,10 @@ onMounted(loadSamples);
           <li v-if="!result.content.elements.length" class="dim">未发现明显涉诈元素</li>
         </ul>
 
-        <div class="divider"></div>
-
-        <h3>取证要点</h3>
-        <ul class="points">
-          <li v-for="(pt, i) in result.points" :key="i">{{ pt }}</li>
-        </ul>
-
-        <p v-if="result.warnings?.length" class="notice" style="margin-top: 10px">
-          {{ result.warnings.join("；") }}
-        </p>
-
-        <div style="display: flex; gap: 10px; flex-wrap: wrap; margin-top: 14px">
-          <button class="btn primary" :disabled="sealing" @click="seal">
-            {{ sealing ? "固化中…" : "🧾 一键固化到司法举证" }}
-          </button>
-        </div>
+          <p v-if="result.warnings?.length" class="notice" style="margin-top: 10px">
+            {{ result.warnings.join("；") }}
+          </p>
+        </details>
       </template>
 
       <p v-else class="dim" style="padding: 40px 0; text-align: center">
@@ -333,8 +318,8 @@ onMounted(loadSamples);
   text-align: left;
   border: 1px solid var(--border);
   border-left: 2px solid rgba(52, 211, 153, 0.55);
-  border-radius: 10px;
-  background: #0a1322;
+  border-radius: var(--radius-sm);
+  background: var(--inset);
   color: var(--text);
   cursor: pointer;
   transition: 0.16s ease;
@@ -363,7 +348,7 @@ onMounted(loadSamples);
 }
 
 .sample-card.bad .s-badge {
-  color: #fecaca;
+  color: var(--red);
   background: rgba(248, 113, 113, 0.14);
 }
 
@@ -374,70 +359,6 @@ onMounted(loadSamples);
 .s-meta {
   font-size: 11px;
   color: var(--dim);
-}
-
-.verdict {
-  border: 1px solid var(--border-strong);
-  border-radius: 12px;
-  padding: 14px 16px;
-  background: #0a1322;
-}
-
-.verdict.ok {
-  border-color: rgba(52, 211, 153, 0.45);
-  background: rgba(52, 211, 153, 0.06);
-}
-
-.verdict.warn {
-  border-color: rgba(251, 191, 36, 0.45);
-  background: rgba(251, 191, 36, 0.06);
-}
-
-.verdict.bad {
-  border-color: rgba(248, 113, 113, 0.5);
-  background: rgba(248, 113, 113, 0.07);
-}
-
-.v-head {
-  display: flex;
-  justify-content: space-between;
-  align-items: baseline;
-  gap: 10px;
-}
-
-.v-title {
-  font-size: 15px;
-  font-weight: 600;
-}
-
-.v-score {
-  font-size: 26px;
-  color: var(--cyan);
-}
-
-.verdict.bad .v-score {
-  color: #fca5a5;
-}
-
-.verdict.warn .v-score {
-  color: #fde68a;
-}
-
-.verdict.ok .v-score {
-  color: #a7f3d0;
-}
-
-.v-text {
-  margin: 8px 0 0;
-  font-size: 13px;
-  line-height: 1.7;
-}
-
-.v-advice {
-  margin: 6px 0 10px;
-  font-size: 12.5px;
-  line-height: 1.7;
-  color: var(--muted);
 }
 
 .tag-row {
@@ -459,7 +380,7 @@ onMounted(loadSamples);
 
 .ela-row img {
   width: 100%;
-  border-radius: 10px;
+  border-radius: var(--radius-sm);
   border: 1px solid var(--border);
   display: block;
 }
@@ -475,7 +396,7 @@ onMounted(loadSamples);
   position: absolute;
   border: 2px solid #f87171;
   border-radius: 4px;
-  box-shadow: 0 0 12px rgba(248, 113, 113, 0.55);
+  box-shadow: 0 0 0 1px rgba(248, 113, 113, 0.9);
   pointer-events: none;
 }
 

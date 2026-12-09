@@ -55,7 +55,7 @@ onActivated(loadStats);
 
 <template>
   <section class="hero">
-    <div class="eyebrow">MULTIMODAL ANTI-FRAUD ENGINE · v5.0</div>
+    <div class="eyebrow">MULTIMODAL ANTI-FRAUD ENGINE · v5.1</div>
     <h1>
       真人还是 AIGC？<br />
       用生理信号给出<strong class="accent">可举证</strong>的答案

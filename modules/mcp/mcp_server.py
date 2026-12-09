@@ -1,4 +1,4 @@
-"""破相 PoXiang · 独立 FastMCP 服务端（v3.0）。
+"""破相 PoXiang · 独立 FastMCP 服务端（v5.1）。
 
 对外暴露 3 个标准 MCP 工具，供 Agent 通过 MCP 协议动态调用：
 
@@ -62,7 +62,7 @@ try:
     from reportlab.pdfbase import pdfmetrics
     from reportlab.pdfbase.cidfonts import UnicodeCIDFont
     from reportlab.pdfgen import canvas as rl_canvas
-    from reportlab.platypus import HRFlowable, KeepTogether, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+    from reportlab.platypus import HRFlowable, KeepTogether, PageBreak, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
     REPORTLAB_AVAILABLE = True
 except Exception:  # pragma: no cover
@@ -364,6 +364,7 @@ def _styles() -> Dict[str, ParagraphStyle]:
         "conf": ParagraphStyle("px-conf", parent=base, fontSize=8, leading=11, alignment=TA_RIGHT, textColor=rl_colors.HexColor("#8894A3")),
         "meta": ParagraphStyle("px-meta", parent=base, fontSize=8.6, leading=14, textColor=rl_colors.HexColor("#55677A")),
         "h2": ParagraphStyle("px-h2", parent=base, fontSize=11.5, leading=18, textColor=rl_colors.HexColor("#00707F"), spaceBefore=12, spaceAfter=6),
+        "h1page": ParagraphStyle("px-h1page", parent=base, fontSize=14, leading=20, textColor=rl_colors.HexColor("#0B1420"), spaceBefore=6, spaceAfter=10),
         "cell": ParagraphStyle("px-cell", parent=base, fontSize=8.6, leading=13.5),
         "head": ParagraphStyle("px-head", parent=base, fontSize=8.6, leading=13.5, textColor=rl_colors.HexColor("#EAF7FF")),
         "sign": ParagraphStyle("px-sign", parent=base, fontSize=9.2, leading=22),
@@ -396,6 +397,75 @@ def _table(rows: List[List[Any]], widths: List[float]) -> Table:
     return table
 
 
+def _event_time(value: Any) -> Optional[float]:
+    """把事件时间统一成秒。兼容 12.3 / "12.3s" / "00:00:12" / "12.3 秒"。"""
+    if value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    text = str(value).strip()
+    if not text:
+        return None
+    if ":" in text:
+        try:
+            parts = [float(part) for part in text.split(":")]
+        except ValueError:
+            return None
+        total = 0.0
+        for part in parts:
+            total = total * 60 + part
+        return total
+    cleaned = text.replace("秒", "").replace("s", "").strip()
+    try:
+        return float(cleaned)
+    except ValueError:
+        return None
+
+
+def _fmt_event_time(seconds: Optional[float]) -> str:
+    """事件时间显示：< 60s 用 12.3s，≥ 60s 用 mm:ss。"""
+    if seconds is None:
+        return "—"
+    if seconds >= 60:
+        minutes = int(seconds // 60)
+        remain = seconds - minutes * 60
+        return "{:02d}:{:04.1f}".format(minutes, remain)
+    return "{:.1f}s".format(seconds)
+
+
+def _normalize_event(item: Any) -> Dict[str, Any]:
+    """把不同来源的事件（dataclass / as_dict / ts+event 契约）统一成 t/kind/detail/severity。"""
+    data = item
+    if hasattr(item, "as_dict"):
+        try:
+            data = item.as_dict()
+        except Exception:
+            data = item
+    if not isinstance(data, dict):
+        data = {
+            "t": getattr(item, "t", None),
+            "kind": getattr(item, "kind", None),
+            "detail": getattr(item, "detail", None),
+            "severity": getattr(item, "severity", None),
+        }
+
+    def pick(*keys: str) -> Any:
+        for key in keys:
+            if key in data and data[key] not in (None, ""):
+                return data[key]
+        return None
+
+    kind = pick("kind", "type", "event", "类型")
+    detail = pick("detail", "desc", "description", "message", "说明", "详情")
+    severity = pick("severity", "level", "等级")
+    return {
+        "t": _event_time(pick("t", "_t", "time_s", "time", "ts", "时间")),
+        "kind": str(kind) if kind else "异常",
+        "detail": str(detail) if detail else (str(severity) if severity else "（无详情）"),
+        "severity": str(severity) if severity else "",
+    }
+
+
 def _generate_and_archive_pdf(report: Dict) -> Dict:
     if not REPORTLAB_AVAILABLE:
         return {"ok": False, "status": "failed", "error": "reportlab 不可用，无法生成 PDF"}
@@ -414,7 +484,7 @@ def _generate_and_archive_pdf(report: Dict) -> Dict:
     account = payload.get("account", "")
     holder = payload.get("holder", "")
     bank = payload.get("bank", "")
-    events = payload.get("physical_events") or []
+    events = [_normalize_event(item) for item in (payload.get("physical_events") or [])]
     data_source = payload.get("data_source", "内置演示数据")
 
     canonical = json.dumps(
@@ -425,7 +495,7 @@ def _generate_and_archive_pdf(report: Dict) -> Dict:
             "snr_db": snr,
             "risk_score": risk,
             "account": _mask_account(account),
-            "events": [e.get("t") for e in events],
+            "events": [item.get("t") for item in events],
         },
         ensure_ascii=False,
         sort_keys=True,
@@ -440,6 +510,82 @@ def _generate_and_archive_pdf(report: Dict) -> Dict:
     page_w = A4[0] - 84
     story: List[Any] = []
 
+    risk_val = float(risk or 0)
+    level = "high" if risk_val >= 60 else "mid" if risk_val >= 30 else "low"
+    level_sentence = {
+        "high": "高度疑似 AI 换脸/涉诈，切勿转账，请立即挂断！",
+        "mid": "存在可疑特征，请通过原手机号二次核实。",
+        "low": "暂未发现明显伪造痕迹，涉及大额资金仍建议电话确认。",
+    }[level]
+    level_color = {"high": "#C0392B", "mid": "#B8860B", "low": "#1E8449"}[level]
+    concl_style = ParagraphStyle(
+        "px-concl", parent=styles["base"], fontSize=12, leading=20,
+        textColor=rl_colors.HexColor(level_color),
+    )
+
+    quality = payload.get("quality")
+    quality_text = "未提供" if quality is None else "{:.0f}%".format(float(quality) * 100)
+
+    # 第 1 页只放「人话」，技术数值（BPM/SNR/哈希）全部后移到附页
+    plain_points = []
+    if bpm:
+        plain_points.append(
+            "心率信号：画面中检出约 {:.0f} 次/分的脉搏节律，{}。".format(
+                bpm, "处于常见生理区间" if 40 <= bpm <= 180 else "偏离常见生理区间，需结合信号质量复核"
+            )
+        )
+    else:
+        plain_points.append("心率信号：本次未提取到稳定的脉搏节律，画面可能不是真实活体。")
+    if snr >= 6:
+        signal_text = "脉搏波清晰，信号强度足以支撑判断"
+    elif snr >= 3:
+        signal_text = "脉搏波可辨，信号强度基本可用"
+    else:
+        signal_text = "脉搏波偏弱、噪声较多，结论需谨慎"
+    plain_points.append("信号质量：{}。".format(signal_text))
+    if events:
+        first_event = events[0]
+        if first_event["t"] is not None:
+            plain_points.append(
+                "画面稳定性：共记录 {} 处物理破防异常，首处在 {} 出现「{}」。".format(
+                    len(events), _fmt_event_time(first_event["t"]), first_event["kind"]
+                )
+            )
+        else:
+            plain_points.append("画面稳定性：共记录 {} 处物理破防异常。".format(len(events)))
+    else:
+        plain_points.append("画面稳定性：逐帧扫描未发现关键点跳变或边缘错位。")
+
+    action_lines = {
+        "high": [
+            "立即挂断视频 / 电话，停止一切转账，不要共享屏幕或安装对方指定的软件。",
+            "通过对方原手机号、官方渠道或线下网点二次核实对方身份。",
+            "保存通话记录、聊天截图与收款账号，拨打 96110 或到属地派出所报案。",
+        ],
+        "mid": [
+            "先不要转账，也不要提供验证码、银行卡密码。",
+            "用对方原手机号或官方渠道回拨核实，不要使用对方提供的号码。",
+            "保存聊天与转账凭证，必要时拨打 96110 咨询。",
+        ],
+        "low": [
+            "暂未发现明显伪造痕迹，仍建议核对来源与对方身份。",
+            "涉及大额资金时，用原手机号或官方渠道二次确认后再操作。",
+            "保留原始文件与设备信息，避免二次压缩影响后续取证。",
+        ],
+    }[level]
+
+    if events:
+        first_t = events[0]["t"]
+        last_t = events[-1]["t"]
+        if first_t is not None and last_t is not None:
+            time_range = "共 {} 处，{} – {}".format(
+                len(events), _fmt_event_time(first_t), _fmt_event_time(last_t)
+            )
+        else:
+            time_range = "共 {} 处".format(len(events))
+    else:
+        time_range = "未检出异常"
+
     story.append(Paragraph("POXIANG · CONFIDENTIAL", styles["conf"]))
     story.append(Spacer(1, 6))
     story.append(Paragraph("司法级电子证据举证报告", styles["title"]))
@@ -447,23 +593,54 @@ def _generate_and_archive_pdf(report: Dict) -> Dict:
     story.append(Paragraph("报告编号：{}　　生成时间：{}　　签发：PoXiang MCP Server".format(report_id, generated_at), styles["meta"]))
     story.append(HRFlowable(width="100%", thickness=1.2, color=rl_colors.HexColor("#00A9C0"), spaceBefore=6, spaceAfter=4))
 
+    # ---------- 第 1 页：综合结论 + 通俗要点 + 行动建议 + 账号时间摘要 ----------
     story.append(KeepTogether([
-        Paragraph("一、案件摘要", styles["h2"]),
+        Paragraph("一、综合结论", styles["h2"]),
+        Paragraph(level_sentence, concl_style),
+        Spacer(1, 4),
         _table([
             [_cell("项目", styles, True), _cell("内容", styles, True)],
+            [_cell("综合风险", styles), _cell("{:g}/100 · {}".format(risk_val, verdict), styles)],
             [_cell("检材来源", styles), _cell(data_source, styles)],
-            [_cell("分析引擎", styles), _cell("PoXiang v3.0 · rPPG + MediaPipe + MCP 工具链", styles)],
+            [_cell("分析引擎", styles), _cell("PoXiang v5.1 · rPPG + MediaPipe + MCP 工具链", styles)],
             [_cell("取证时间", styles), _cell(generated_at, styles)],
         ], [86, page_w - 86]),
     ]))
 
     story.append(KeepTogether([
-        Paragraph("二、生物信号活体鉴伪", styles["h2"]),
+        Paragraph("二、通俗分析要点", styles["h2"]),
+        *[Paragraph("· " + line, styles["base"]) for line in plain_points],
+    ]))
+
+    story.append(KeepTogether([
+        Paragraph("三、行动建议", styles["h2"]),
+        *[Paragraph("{}. {}".format(i + 1, line), styles["base"]) for i, line in enumerate(action_lines)],
+    ]))
+
+    story.append(KeepTogether([
+        Paragraph("四、涉诈账号与时间摘要", styles["h2"]),
+        _table([
+            [_cell("字段", styles, True), _cell("值", styles, True)],
+            [_cell("收款账号", styles), _cell(_mask_account(account) if account else "未提取", styles)],
+            [_cell("户名", styles), _cell(holder or "待核实", styles)],
+            [_cell("开户行", styles), _cell(bank or "待核实", styles)],
+            [_cell("物理异常时间", styles), _cell(time_range, styles)],
+        ], [86, page_w - 86]),
+    ]))
+
+    # ---------- 第 2 页：附页 · 技术参数与司法存证 ----------
+    story.append(PageBreak())
+    story.append(Paragraph("附页：技术参数与司法存证", styles["h1page"]))
+    story.append(HRFlowable(width="100%", thickness=1.0, color=rl_colors.HexColor("#00A9C0"), spaceBefore=2, spaceAfter=6))
+
+    story.append(KeepTogether([
+        Paragraph("五、生物信号技术参数", styles["h2"]),
         _table([
             [_cell("检测项", styles, True), _cell("观测值", styles, True), _cell("判定", styles, True)],
             [_cell("心率（rPPG 频谱）", styles), _cell("{:.0f} BPM".format(bpm), styles), _cell("生理区间内" if 40 <= bpm <= 180 else "异常", styles)],
             [_cell("信噪比（SNR）", styles), _cell("{:.1f} dB".format(snr), styles), _cell("信号可用" if snr >= 3 else "噪声偏高", styles)],
-            [_cell("综合风险", styles), _cell("{}/100".format(risk), styles), _cell(verdict, styles)],
+            [_cell("信号质量", styles), _cell(quality_text, styles), _cell("越高越可信", styles)],
+            [_cell("综合风险", styles), _cell("{:g}/100".format(risk_val), styles), _cell(verdict, styles)],
         ], [150, 150, page_w - 300]),
     ]))
 
@@ -471,30 +648,19 @@ def _generate_and_archive_pdf(report: Dict) -> Dict:
     if events:
         for item in events[:8]:
             event_rows.append([
-                _cell("{:.1f}s".format(float(item.get("t", 0))), styles),
-                _cell(item.get("kind", ""), styles),
-                _cell(item.get("detail", ""), styles),
+                _cell(_fmt_event_time(item["t"]), styles),
+                _cell(item["kind"], styles),
+                _cell(item["detail"], styles),
             ])
     else:
         event_rows.append([_cell("--", styles), _cell("未检出", styles), _cell("本次会话未记录物理破防异常", styles)])
     story.append(KeepTogether([
-        Paragraph("三、物理破防异常时间戳", styles["h2"]),
+        Paragraph("六、物理破防异常时间戳", styles["h2"]),
         _table(event_rows, [58, 110, page_w - 168]),
     ]))
 
     story.append(KeepTogether([
-        Paragraph("四、涉诈账号情报", styles["h2"]),
-        _table([
-            [_cell("字段", styles, True), _cell("值", styles, True)],
-            [_cell("收款账号", styles), _cell(_mask_account(account) if account else "未提取", styles)],
-            [_cell("户名", styles), _cell(holder or "待核实", styles)],
-            [_cell("开户行", styles), _cell(bank or "待核实", styles)],
-            [_cell("处置建议", styles), _cell("移交属地反诈中心，同步开户行冻结", styles)],
-        ], [86, page_w - 86]),
-    ]))
-
-    story.append(KeepTogether([
-        Paragraph("五、证据链与完整性", styles["h2"]),
+        Paragraph("七、证据链与完整性", styles["h2"]),
         _table([
             [_cell("证据编号", styles, True), _cell("类型", styles, True), _cell("哈希指纹（SHA-256 前 16 位）", styles, True), _cell("状态", styles, True)],
             [_cell("BX-01", styles), _cell("报告要素摘要", styles), _cell(payload_hash[:16], styles), _cell("已固化", styles)],
@@ -506,7 +672,7 @@ def _generate_and_archive_pdf(report: Dict) -> Dict:
     ]))
 
     story.append(KeepTogether([
-        Paragraph("六、声明", styles["h2"]),
+        Paragraph("八、声明", styles["h2"]),
         Paragraph("1. 本报告由 PoXiang MCP Server 通过标准 MCP 协议生成，报告要素经 SHA-256 固化，任一字段改动将导致指纹不一致。", styles["base"]),
         Paragraph("2. 报告数据来源于本地鉴伪模块与蜜罐会话记录，模拟情报仅用于演示，不构成法律意见。", styles["base"]),
         Paragraph("3. 正式提交司法机关时，应同时移交原始视频、完整通话录音与 MCP 调用日志。", styles["base"]),

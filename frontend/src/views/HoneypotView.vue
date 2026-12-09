@@ -5,6 +5,7 @@ import { modelConfig, openConfig } from "../composables/useConfig";
 import ReportModal from "../components/ReportModal.vue";
 import { loadState, saveState, clearState } from "../composables/usePersist";
 import { buildKeywords, buildScene, inferCategory as inferCategoryByText, isDirty } from "../composables/useClassify";
+import { actionsOf, bannerOf, explainHoneypot, honeypotLevel } from "../composables/verdict";
 
 const route = useRoute();
 const router = useRouter();
@@ -250,6 +251,22 @@ const bestTurn = computed(() => {
   return turns.value.reduce((acc, cur) => (cur.confidence > acc.confidence ? cur : acc), turns.value[0]);
 });
 
+// 四段式：把最佳轮意图合并回本轮结果，横幅/解释/动作共用一份口径
+const mergedVerdict = computed(() => {
+  const r = result.value;
+  if (!r) return null;
+  return {
+    ...r,
+    intent: bestTurn.value?.intent || r.intent || "",
+    confidence: bestTurn.value?.confidence ?? r.confidence ?? 0
+  };
+});
+
+const level = computed(() => honeypotLevel(mergedVerdict.value));
+const banner = computed(() => bannerOf(level.value));
+const why = computed(() => explainHoneypot(mergedVerdict.value));
+const actions = computed(() => actionsOf(level.value));
+
 function inferCategory() {
   const intent = bestTurn.value?.intent || result.value?.intent || "";
   const hit = CATEGORY_BY_INTENT_FALLBACK.find(([word]) => intent.includes(word));
@@ -314,10 +331,19 @@ const allCards = computed(() => {
 
 const reportSections = computed(() => {
   const lines = messages.value.map((m) => `${m.role === "scam" ? "骗子" : "AI 替身"}：${m.content}`);
+  const v = mergedVerdict.value;
   return [
-    { title: "对话记录", lines: lines.length ? lines : ["暂无对话"] },
+    { title: "一句话结论", lines: [v ? banner.value.title : "本轮会话尚无结论"] },
+    { title: "通俗分析要点", lines: v ? why.value : ["暂无对话"] },
+    { title: "下一步建议", lines: actions.value },
+    {
+      title: "对话记录",
+      tech: true,
+      lines: lines.length ? lines : ["暂无对话"]
+    },
     {
       title: "意图与情报",
+      tech: true,
       lines: [
         `识别意图：${bestTurn.value?.intent || result.value?.intent || "—"}，置信度 ${(((bestTurn.value?.confidence ?? result.value?.confidence) || 0) * 100).toFixed(0)}%`,
         `人设：${result.value?.persona || "—"}，生成方式：${result.value?.llm_used ? "真实大模型" : "RAG 模板"}`,
@@ -326,6 +352,7 @@ const reportSections = computed(() => {
     },
     {
       title: "MCP 调用链",
+      tech: true,
       lines: (result.value?.mcp_calls || []).map((c, i) => `[${i + 1}] ${c.tool || c.name || "tool"} → ${c.status || c.result || "ok"}`)
     }
   ];
@@ -437,60 +464,88 @@ onMounted(scrollToEnd);
       </div>
 
       <template v-else>
-        <div class="kpi-row" style="grid-template-columns: repeat(2, minmax(0, 1fr))">
-          <div class="kpi">
-            <div class="kpi-label">识别意图 · 最佳轮</div>
-            <div class="kpi-value" style="font-size: 16px">{{ bestTurn?.intent || result.intent || "—" }}</div>
-          </div>
-          <div class="kpi">
-            <div class="kpi-label">置信度 · 最佳轮</div>
-            <div class="kpi-value">{{ ((bestTurn?.confidence ?? result.confidence) * 100).toFixed(0) }}<small>%</small></div>
-          </div>
-          <div class="kpi">
-            <div class="kpi-label">当前人设</div>
-            <div class="kpi-value" style="font-size: 15px">{{ result.persona || "—" }}</div>
-          </div>
-          <div class="kpi">
-            <div class="kpi-label">生成方式</div>
-            <div class="kpi-value" style="font-size: 15px">
-              {{ result.llm_used ? "真实大模型" : "RAG 模板" }}
-            </div>
-          </div>
+        <div class="vbanner" :class="banner.tone">
+          <span class="vb-icon">{{ banner.icon }}</span>
+          <strong class="vb-title">{{ banner.title }}</strong>
         </div>
 
-        <div class="divider"></div>
-        <h3>涉诈情报</h3>
-        <p v-if="!result.entities.cards.length && !result.entities.links.length && !result.entities.phones.length" class="dim">
-          本轮未提取到实体
-        </p>
-        <div v-else style="display: flex; gap: 8px; flex-wrap: wrap">
-          <span v-for="c in result.entities.cards" :key="c" class="tag bad">卡号 {{ c }}</span>
-          <span v-for="l in result.entities.links" :key="l" class="tag warn">链接 {{ l }}</span>
-          <span v-for="p in result.entities.phones" :key="p" class="tag warn">电话 {{ p }}</span>
-        </div>
+        <section class="vsec">
+          <h3>为什么这么判</h3>
+          <ul class="vpoints">
+            <li v-for="(line, i) in why" :key="i">{{ line }}</li>
+          </ul>
+        </section>
 
-        <div class="divider"></div>
-        <h3>MCP 调用链</h3>
-        <div v-if="result.mcp_calls.length" class="log">
-          <div v-for="(call, i) in result.mcp_calls" :key="i">
-            <span class="t">[{{ i + 1 }}]</span>
-            {{ call.tool || call.name || "tool" }}
-            <span class="dim">→ {{ call.status || call.result || "ok" }}</span>
-          </div>
-        </div>
-        <p v-else class="dim">本轮无 MCP 调用</p>
+        <section class="vsec">
+          <h3>现在该怎么办</h3>
+          <ol class="vactions">
+            <li v-for="(line, i) in actions" :key="i">{{ line }}</li>
+          </ol>
+        </section>
 
-        <template v-if="result.trace.length">
+        <details class="vtech">
+          <summary>展开专业技术与司法存证详情</summary>
           <div class="divider"></div>
-          <h3>状态流转 · 最近一轮</h3>
-          <div class="log">
-            <div v-for="(step, i) in result.trace" :key="i">
-              <span class="t">{{ String(i + 1).padStart(2, "0") }}</span>
-              {{ step.node || step.step || step }}
-              <span v-if="step.detail" class="dim">· {{ step.detail }}</span>
+
+          <p v-if="result.warnings?.length" class="notice" style="margin-bottom: 12px">
+            {{ result.warnings.join("；") }}
+          </p>
+
+          <div class="kpi-row" style="grid-template-columns: repeat(2, minmax(0, 1fr))">
+            <div class="kpi">
+              <div class="kpi-label">识别意图 · 最佳轮</div>
+              <div class="kpi-value" style="font-size: 16px">{{ bestTurn?.intent || result.intent || "—" }}</div>
+            </div>
+            <div class="kpi">
+              <div class="kpi-label">置信度 · 最佳轮</div>
+              <div class="kpi-value">{{ ((bestTurn?.confidence ?? result.confidence) * 100).toFixed(0) }}<small>%</small></div>
+            </div>
+            <div class="kpi">
+              <div class="kpi-label">当前人设</div>
+              <div class="kpi-value" style="font-size: 15px">{{ result.persona || "—" }}</div>
+            </div>
+            <div class="kpi">
+              <div class="kpi-label">生成方式</div>
+              <div class="kpi-value" style="font-size: 15px">
+                {{ result.llm_used ? "真实大模型" : "RAG 模板" }}
+              </div>
             </div>
           </div>
-        </template>
+
+          <div class="divider"></div>
+          <h3>涉诈情报</h3>
+          <p v-if="!result.entities.cards.length && !result.entities.links.length && !result.entities.phones.length" class="dim">
+            本轮未提取到实体
+          </p>
+          <div v-else style="display: flex; gap: 8px; flex-wrap: wrap">
+            <span v-for="c in result.entities.cards" :key="c" class="tag bad">卡号 {{ c }}</span>
+            <span v-for="l in result.entities.links" :key="l" class="tag warn">链接 {{ l }}</span>
+            <span v-for="p in result.entities.phones" :key="p" class="tag warn">电话 {{ p }}</span>
+          </div>
+
+          <div class="divider"></div>
+          <h3>MCP 调用链</h3>
+          <div v-if="result.mcp_calls.length" class="log">
+            <div v-for="(call, i) in result.mcp_calls" :key="i">
+              <span class="t">[{{ i + 1 }}]</span>
+              {{ call.tool || call.name || "tool" }}
+              <span class="dim">→ {{ call.status || call.result || "ok" }}</span>
+            </div>
+          </div>
+          <p v-else class="dim">本轮无 MCP 调用</p>
+
+          <template v-if="result.trace.length">
+            <div class="divider"></div>
+            <h3>状态流转 · 最近一轮</h3>
+            <div class="log">
+              <div v-for="(step, i) in result.trace" :key="i">
+                <span class="t">{{ String(i + 1).padStart(2, "0") }}</span>
+                {{ step.node || step.step || step }}
+                <span v-if="step.detail" class="dim">· {{ step.detail }}</span>
+              </div>
+            </div>
+          </template>
+        </details>
       </template>
 
       <div class="divider"></div>

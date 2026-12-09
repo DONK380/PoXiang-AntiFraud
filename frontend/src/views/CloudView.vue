@@ -53,6 +53,7 @@ function stopPolling() {
 onMounted(() => {
   startPolling();
   loadCleaning();
+  loadHarvestStatus();
   if (route.query.prefill) {
     const payload = loadState("kb.prefill", null);
     if (applyPrefill(payload)) clearState("kb.prefill");
@@ -63,6 +64,7 @@ onActivated(() => {
   startPolling();
   loadRecent();
   loadCleaning();
+  loadHarvestStatus();
   if (route.query.prefill) {
     const payload = loadState("kb.prefill", null);
     if (applyPrefill(payload)) clearState("kb.prefill");
@@ -78,29 +80,148 @@ const cleaningBusy = ref(false);
 const harvestQuery = ref("AI换脸 视频诈骗");
 const harvesting = ref(false);
 const harvestMsg = ref("");
+const harvestStatus = ref(null);
+const harvestResult = ref(null);
+
+const harvestItems = computed(() => (harvestResult.value?.items || []).slice(0, 10));
+
+const harvestStatusText = computed(() => {
+  const s = harvestStatus.value;
+  if (!s) return "采集状态暂不可用";
+  const interval = s.interval_hours != null ? `每 ${s.interval_hours} 小时自动更新` : "自动更新周期未知";
+  if (!s.auto_enabled) return "自动更新已关闭";
+  if (!s.last || !s.last.at) return `${interval} · 尚未自动采集过`;
+  const at = String(s.last.at).replace("T", " ").slice(0, 16);
+  const added = s.last.inserted != null ? `（新增 ${s.last.inserted} 条）` : "";
+  return `${interval} · 上次更新 ${at}${added}`;
+});
+
+function sourceText(source) {
+  const raw = String(source || "");
+  const key = raw.startsWith("web:") ? raw.slice(4) : raw;
+  const map = { bing: "bing 新闻", chinanews: "中新网", "12321": "12321" };
+  return map[key] || key || "未知来源";
+}
+
+async function loadHarvestStatus() {
+  try {
+    const res = await fetch("/api/v1/kb/harvest-status", { cache: "no-store" });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    harvestStatus.value = await res.json();
+  } catch (err) {
+    harvestStatus.value = null;
+  }
+}
 
 async function runHarvest() {
   harvesting.value = true;
   harvestMsg.value = "正在联网抓取并结构化…";
+  harvestResult.value = null;
   try {
     const res = await fetch("/api/v1/kb/web-harvest", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ query: harvestQuery.value.trim() || "AI换脸 视频诈骗", limit: 6 })
+      body: JSON.stringify({
+        query: harvestQuery.value.trim() || "AI换脸 视频诈骗",
+        limit: 10,
+        use_llm: false
+      })
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
-    harvestMsg.value = `本次联网抓取 ${data.fetched} 条，去重后新增 ${data.inserted} 条（来源 ${data.source}）`;
-    await Promise.all([loadRecent(), loadCleaning(), refresh()]);
-    if (data.items?.length) {
-      searchQuery.value = data.items[0].scene;
-      await doSearch();
+    harvestResult.value = data;
+    const items = Array.isArray(data.items) ? data.items : [];
+    const fetched = data.fetched ?? items.length;
+    const insertedCount = items.filter((item) => item.status === "inserted").length;
+    const skipped = data.skipped || {};
+    let msg;
+    if (!items.length) {
+      msg = `本次未抓到合格案例（抓取 ${fetched} 条，均未通过筛选）`;
+    } else if (!items.some((item) => item.status === "inserted")) {
+      msg = `本次无新增，抓到的 ${items.length} 条都已在库中`;
+    } else {
+      msg = `本次新增 ${insertedCount} 条，其余 ${Math.max(0, items.length - insertedCount)} 条已在库中`;
     }
+    const skippedBits = [];
+    if (skipped.nocategory) skippedBits.push(`${skipped.nocategory} 条因无法归类`);
+    if (skipped.nobody) skippedBits.push(`${skipped.nobody} 条因无正文`);
+    if (skippedBits.length) msg += `，另有 ${skippedBits.join(" / ")}被跳过`;
+    harvestMsg.value = msg;
+    await Promise.all([loadRecent(), loadCleaning(), refresh(), loadHarvestStatus()]);
+    if (entriesOpen.value) await loadEntries(entriesSource.value);
   } catch (err) {
-    harvestMsg.value = `采集失败：${err.message}`;
+    harvestResult.value = null;
+    harvestMsg.value = "本次未抓到合格案例（抓取 0 条，均未通过筛选）· 采集接口暂不可用";
   } finally {
     harvesting.value = false;
   }
+}
+
+/* ---------------- 库内数据明细 ---------------- */
+const entriesOpen = ref(false);
+const entriesSource = ref("all");
+const entries = ref(null);
+const entriesLoading = ref(false);
+const entriesError = ref("");
+
+const entryFilters = computed(() => {
+  const counts = entries.value?.counts || {};
+  return [
+    { key: "all", label: "全部", count: counts.all },
+    { key: "web", label: "真实新闻爬虫", count: counts.web },
+    { key: "manual", label: "人工精编", count: counts.manual },
+    { key: "seed", label: "场景种子", count: counts.seed }
+  ];
+});
+
+function sourceKindLabel(source) {
+  const raw = String(source || "");
+  if (raw.startsWith("web:")) return "真实新闻";
+  if (raw.startsWith("seed")) return "场景种子";
+  if (!raw) return "人工精编";
+  return "其他来源";
+}
+
+function sourceTone(source) {
+  const raw = String(source || "");
+  if (raw.startsWith("web:")) return "src-web";
+  if (raw.startsWith("seed")) return "src-seed";
+  return "src-manual";
+}
+
+function riskLabel(level) {
+  return { high: "高风险", medium: "中风险", low: "低风险" }[level] || level || "—";
+}
+
+function riskTone(level) {
+  return { high: "bad", medium: "warn", low: "ok" }[level] || "";
+}
+
+async function loadEntries(source) {
+  entriesSource.value = source || "all";
+  entriesLoading.value = true;
+  entriesError.value = "";
+  let status = 0;
+  try {
+    const res = await fetch(`/api/v1/kb/entries?source=${encodeURIComponent(entriesSource.value)}&limit=100`, {
+      cache: "no-store"
+    });
+    status = res.status;
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    entries.value = await res.json();
+  } catch (err) {
+    entries.value = null;
+    // 404 = 端点未就绪（可以重试/等上线）；其它（500 等）= 服务端异常，两者文案分开
+    entriesError.value = status === 404 ? "库内明细暂不可用（接口未就绪）" : "库内明细加载失败，请稍后重试";
+  } finally {
+    entriesLoading.value = false;
+  }
+}
+
+function onEntriesToggle(event) {
+  const open = event.target.open;
+  entriesOpen.value = open;
+  if (open && !entries.value && !entriesLoading.value) loadEntries(entriesSource.value);
 }
 
 async function loadCleaning() {
@@ -526,6 +647,35 @@ onMounted(() => {
       幂等跳过已存在 {{ cleaning.report.skipped_existing ?? cleaning.report.deduped ?? 0 }} 条 ·
       当前库内有效总计 {{ cleaning.db?.total ?? cleaning.report.total_in_db }} 条
     </p>
+
+    <details class="entries-box" @toggle="onEntriesToggle">
+      <summary>查看库内数据明细</summary>
+
+      <div class="entries-toolbar">
+        <button
+          v-for="f in entryFilters"
+          :key="f.key"
+          class="chip"
+          :class="{ active: entriesSource === f.key }"
+          :disabled="entriesLoading"
+          @click="loadEntries(f.key)"
+        >
+          {{ f.label }} <span class="chip-count">{{ f.count ?? "—" }}</span>
+        </button>
+      </div>
+
+      <p v-if="entriesError" class="dim" style="margin: 8px 0 0">{{ entriesError }}</p>
+      <p v-else-if="entriesLoading" class="dim" style="margin: 8px 0 0">加载中…</p>
+      <div v-else-if="entries && entries.items && entries.items.length" class="entry-list">
+        <div v-for="entry in entries.items" :key="entry.id" class="entry-row">
+          <span class="e-title" :title="entry.title || entry.scene">{{ entry.title || entry.scene || entry.id }}</span>
+          <span class="tag">{{ entry.category || "未分类" }}</span>
+          <span class="tag" :class="sourceTone(entry.source)">{{ sourceKindLabel(entry.source) }}</span>
+          <span class="tag" :class="riskTone(entry.risk_level)">{{ riskLabel(entry.risk_level) }}</span>
+        </div>
+      </div>
+      <p v-else class="dim" style="margin: 8px 0 0">暂无数据</p>
+    </details>
   </div>
 
   <div class="panel">
@@ -583,6 +733,8 @@ onMounted(() => {
       检索命中 → 人工确认 → 一键沉淀 → 立刻被后续对话检索，形成自进化闭环。新增条目在进程内热更新，无需重启。
     </p>
 
+    <p class="harvest-status">{{ harvestStatusText }}</p>
+
     <div class="harvest-row">
       <input v-model="harvestQuery" placeholder="AI换脸 视频诈骗" @keydown.enter="runHarvest" />
       <button class="btn primary" :disabled="harvesting" @click="runHarvest">
@@ -590,6 +742,24 @@ onMounted(() => {
       </button>
     </div>
     <p v-if="harvestMsg" class="notice" style="margin: 0 0 6px">{{ harvestMsg }}</p>
+
+    <div v-if="harvestItems.length" class="harvest-detail">
+      <div v-for="(item, i) in harvestItems" :key="i" class="harvest-item">
+        <a
+          v-if="item.url"
+          class="h-title"
+          :href="item.url"
+          target="_blank"
+          rel="noopener"
+          :title="item.title"
+        >{{ item.title || "（无标题）" }}</a>
+        <span v-else class="h-title h-title-plain" :title="item.title">{{ item.title || "（无标题）" }}</span>
+        <span class="tag src-tag">{{ sourceText(item.source) }}</span>
+        <span class="tag" :class="item.status === 'inserted' ? 'new-ok' : 'dup'">
+          {{ item.status === "inserted" ? "新入库" : "库中已有" }}
+        </span>
+      </div>
+    </div>
 
     <div class="grid two" style="gap: 16px">
       <div>
@@ -677,8 +847,8 @@ onMounted(() => {
 .hit {
   padding: 10px;
   border: 1px solid var(--border);
-  border-radius: 10px;
-  background: #0a1322;
+  border-radius: var(--radius-sm);
+  background: var(--inset);
 }
 
 .hit :deep(mark) {
@@ -705,13 +875,13 @@ onMounted(() => {
 }
 
 .score-badge.ok {
-  color: #a7f3d0;
+  color: var(--green);
   border-color: rgba(52, 211, 153, 0.5);
   background: rgba(52, 211, 153, 0.1);
 }
 
 .score-badge.warn {
-  color: #fde68a;
+  color: var(--amber);
   border-color: rgba(251, 191, 36, 0.45);
   background: rgba(251, 191, 36, 0.08);
 }
@@ -727,12 +897,194 @@ onMounted(() => {
 .score-bar i {
   display: block;
   height: 100%;
-  background: linear-gradient(90deg, var(--cyan), #67e8f9);
+  background: var(--cyan);
 }
 
 .hit-btn {
   padding: 4px 9px;
   font-size: 11.5px;
+}
+
+/* ---------------- 采集状态与结果明细 ---------------- */
+.harvest-status {
+  margin: 10px 0 0;
+  font-size: 12px;
+  color: var(--dim);
+  font-family: var(--mono);
+}
+
+.harvest-detail {
+  margin: 0 0 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--inset);
+  overflow: hidden;
+}
+
+.harvest-item {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border);
+}
+
+.harvest-item:last-child {
+  border-bottom: none;
+}
+
+.h-title {
+  display: block;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  overflow-wrap: anywhere;
+  font-size: 12.5px;
+  color: var(--text);
+  text-decoration: none;
+}
+
+.h-title:hover {
+  color: var(--cyan);
+}
+
+.h-title-plain {
+  cursor: default;
+  color: var(--muted);
+}
+
+.src-tag {
+  white-space: nowrap;
+}
+
+.new-ok {
+  color: #86efac;
+  border-color: rgba(34, 197, 94, 0.4);
+  background: rgba(34, 197, 94, 0.15);
+}
+
+.dup {
+  color: var(--muted);
+}
+
+/* ---------------- 库内数据明细 ---------------- */
+.entries-box {
+  margin-top: 16px;
+  padding: 0 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--inset);
+}
+
+.entries-box > summary {
+  cursor: pointer;
+  padding: 12px 0;
+  font-size: 12.5px;
+  color: var(--muted);
+  list-style: none;
+}
+
+.entries-box > summary::-webkit-details-marker {
+  display: none;
+}
+
+.entries-box > summary::before {
+  content: "▸ ";
+  color: var(--dim);
+}
+
+.entries-box[open] > summary::before {
+  content: "▾ ";
+}
+
+.entries-box > summary:hover {
+  color: var(--text);
+}
+
+.entries-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-bottom: 10px;
+}
+
+.chip {
+  font-size: 12px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--muted);
+  cursor: pointer;
+  transition: 0.16s ease;
+  white-space: nowrap;
+}
+
+.chip:hover:not(:disabled) {
+  color: var(--text);
+}
+
+.chip.active {
+  color: var(--text);
+  border-color: var(--cyan);
+  background: rgba(34, 211, 238, 0.1);
+}
+
+.chip:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.chip-count {
+  font-family: var(--mono);
+  color: var(--dim);
+  margin-left: 2px;
+}
+
+.entry-list {
+  max-height: 320px;
+  overflow-y: auto;
+  margin-bottom: 12px;
+  border-top: 1px solid var(--border);
+}
+
+.entry-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto auto;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.entry-row:last-child {
+  border-bottom: none;
+}
+
+.e-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  overflow-wrap: anywhere;
+  font-size: 12.5px;
+  color: var(--text);
+}
+
+.src-web {
+  color: #86efac;
+  border-color: rgba(34, 197, 94, 0.4);
+}
+
+.src-manual {
+  color: #93c5fd;
+  border-color: rgba(59, 130, 246, 0.4);
+}
+
+.src-seed {
+  color: var(--muted);
 }
 
 </style>

@@ -138,7 +138,7 @@ function verify() {
 
 function exportReport() {
   const report = {
-    system: "破相 PoXiang v5.0",
+    system: "破相 PoXiang v5.1",
     generated_at: new Date().toISOString(),
     algorithm: "SHA-256",
     chain_length: total.value,
@@ -261,15 +261,15 @@ onActivated(load);
       </p>
 
       <div v-else class="log" style="max-height: 520px">
-        <div v-for="b in visible" :key="b.index" style="padding: 8px 0; border-bottom: 1px dashed #1d2b45">
+        <div v-for="b in visible" :key="b.index" style="padding: 8px 0; border-bottom: 1px dashed var(--border)">
           <div>
             <span class="t">#{{ String(b.index).padStart(3, "0") }}</span>
             <span class="tag ok" style="margin-left: 8px">{{ b.kind }}</span>
             <span class="dim" style="margin-left: 8px">{{ b.ts.slice(0, 19).replace("T", " ") }}</span>
           </div>
           <div style="color: #c7d2e4; margin: 4px 0">{{ b.content }}</div>
-          <div>prev {{ b.prev }}</div>
-          <div style="color: var(--cyan)">hash {{ b.hash }}</div>
+          <div class="mono">prev {{ b.prev }}</div>
+          <div class="mono">hash {{ b.hash }}</div>
         </div>
       </div>
     </div>

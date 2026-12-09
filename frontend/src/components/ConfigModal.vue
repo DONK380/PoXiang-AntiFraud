@@ -56,9 +56,9 @@ import { modelConfig, uiState, closeConfig, clearConfig, maskedKey } from "../co
 
 .dialog {
   width: min(520px, 100%);
-  background: linear-gradient(180deg, #121d31, #0b1422);
+  background: var(--panel);
   border: 1px solid var(--border-strong);
-  border-radius: 16px;
+  border-radius: var(--radius);
   padding: 20px;
   box-shadow: 0 30px 80px rgba(0, 0, 0, 0.55);
 }

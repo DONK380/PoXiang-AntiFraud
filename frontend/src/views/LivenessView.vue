@@ -4,6 +4,7 @@ import { useRouter } from "vue-router";
 import ReportModal from "../components/ReportModal.vue";
 import ImageForensics from "./ImageForensics.vue";
 import { loadState, saveState, clearState } from "../composables/usePersist";
+import { actionsOf, bannerOf, explainLiveness, levelOfScore } from "../composables/verdict";
 
 const router = useRouter();
 
@@ -411,26 +412,12 @@ const riskTag = computed(() => {
 
 const plain = computed(() => {
   if (!result.value) return null;
-  const r = result.value.risk_score;
-  if (r >= 60)
-    return {
-      tone: "bad",
-      icon: "⛔",
-      title: "这大概率不是真人",
-      text: "画面高度疑似 AI 换脸或翻拍。不要转账、不要在视频里确认身份；把视频和聊天记录保存好，直接报警或联系银行冻结。"
-    };
-  if (r >= 30)
-    return {
-      tone: "warn",
-      icon: "⚠️",
-      title: "有点可疑，先别转钱",
-      text: "检测到部分异常特征。让对方在镜头前转头、遮住半张脸再说句话，再验一次；仍不放心就走线下核实。"
-    };
+  // 四段式：① 横幅按「含人工挑战后的建议风险」定性 ② 人话解释带具体数值 ③ 按档位给动作
+  const level = levelOfScore(effectiveRisk.value);
   return {
-    tone: "ok",
-    icon: "✅",
-    title: "看起来是真人出镜",
-    text: "心跳信号和面部运动自然，没发现伪造痕迹。可以正常沟通；只要涉及转账，仍建议当面或另拨电话确认。"
+    ...bannerOf(level),
+    why: explainLiveness(result.value),
+    actions: actionsOf(level)
   };
 });
 
@@ -469,6 +456,7 @@ const peakX = computed(() => {
 const reportSections = computed(() => {
   if (!result.value) return [];
   const r = result.value;
+  const plainVal = plain.value || { title: "", why: [], actions: [] };
   const physicalLines = r.physical
     ? [
         `物理风险 ${r.physical.risk_score}：${r.physical.verdict}`,
@@ -476,25 +464,28 @@ const reportSections = computed(() => {
       ]
     : ["本次未取得物理检测结果"];
   return [
+    { title: "一句话结论", lines: [plainVal.title] },
+    { title: "通俗分析要点", lines: plainVal.why },
+    { title: "下一步建议", lines: plainVal.actions },
     {
       title: "案件摘要",
+      tech: true,
       lines: [
         `检材：${fileName.value || r.request_id}`,
         `检测时间：${new Date().toLocaleString()}，请求号 ${r.request_id}`,
         `结论：${r.verdict}（综合风险 ${r.risk_score}）`
       ]
     },
-    { title: "一句话结论", lines: [`${plain.value.title}。${plain.value.text}`] },
     {
       title: "活体鉴伪摘要",
+      tech: true,
       lines: [
         `综合风险 ${r.risk_score}（${r.verdict}）`,
         `心率 ${r.liveness.bpm} BPM，信噪比 ${r.liveness.snr_db} dB，信号质量 ${(r.liveness.quality * 100).toFixed(0)}%`,
         `分析帧数 ${r.liveness.frames}，耗时 ${r.elapsed_ms} ms，请求号 ${r.request_id}`
       ]
     },
-    { title: "物理破防事件", lines: physicalLines },
-    { title: "下一步建议", lines: [plain.value.text] }
+    { title: "物理破防事件", tech: true, lines: physicalLines }
   ];
 });
 
@@ -632,16 +623,26 @@ onUnmounted(() => {
       </div>
 
       <template v-if="result">
-        <div v-if="plain" class="verdict" :class="plain.tone">
-          <div class="v-icon">{{ plain.icon }}</div>
-          <div>
-            <div class="v-title">{{ plain.title }}</div>
-            <p class="v-text">{{ plain.text }}</p>
-            <p v-if="challengeVerdictText" class="v-extra">
-              人工挑战：{{ challengeVerdictText }} · 建议风险 {{ effectiveRisk }}
-            </p>
-          </div>
+        <div v-if="plain" class="vbanner" :class="plain.tone">
+          <span class="vb-icon">{{ plain.icon }}</span>
+          <strong class="vb-title">{{ plain.title }}</strong>
+          <span class="vb-score">{{ effectiveRisk }}</span>
         </div>
+
+        <section v-if="plain" class="vsec">
+          <h3>为什么这么判</h3>
+          <ul class="vpoints">
+            <li v-for="(line, i) in plain.why" :key="i">{{ line }}</li>
+            <li v-if="challengeVerdictText">人工挑战：{{ challengeVerdictText }} · 建议风险 {{ effectiveRisk }}</li>
+          </ul>
+        </section>
+
+        <section v-if="plain" class="vsec">
+          <h3>现在该怎么办</h3>
+          <ol class="vactions">
+            <li v-for="(line, i) in plain.actions" :key="i">{{ line }}</li>
+          </ol>
+        </section>
 
         <div class="flow-actions">
           <button class="btn" :disabled="sealing" @click="sealToEvidence">
@@ -651,7 +652,9 @@ onUnmounted(() => {
           <button class="btn ghost" @click="openFullReport">📄 一键生成完整取证报告</button>
         </div>
 
-        <div class="divider"></div>
+        <details class="vtech">
+          <summary>展开专业技术与司法存证详情</summary>
+          <div class="divider"></div>
 
         <div style="display: flex; align-items: baseline; gap: 12px">
           <div class="kpi-value" style="font-size: 40px; color: riskColor">
@@ -665,7 +668,7 @@ onUnmounted(() => {
           </div>
         </div>
 
-        <div style="height: 8px; border-radius: 999px; background: #0a1322; margin: 14px 0 18px; overflow: hidden">
+        <div style="height: 8px; border-radius: 999px; background: var(--inset); margin: 14px 0 18px; overflow: hidden">
           <div
             :style="{
               width: result.risk_score + '%',
@@ -776,6 +779,7 @@ onUnmounted(() => {
         <p v-if="result.warnings?.length" class="notice" style="margin-top: 12px">
           {{ result.warnings.join("；") }}
         </p>
+        </details>
       </template>
     </div>
   </div>
@@ -870,7 +874,7 @@ onUnmounted(() => {
       </div>
       <p class="vr-main">{{ challengeVerdictText }}</p>
       <p class="vr-advice">{{ challengeAdvice }}</p>
-      <button class="btn primary" :disabled="sealing" @click="sealChallenge">
+      <button class="btn primary seal-wide" :disabled="sealing" @click="sealChallenge">
         {{ sealing ? "固化中…" : "🧾 一键将本次破防结果固化到司法举证" }}
       </button>
     </div>
@@ -924,8 +928,8 @@ onUnmounted(() => {
   padding: 4px;
   margin-bottom: 16px;
   border: 1px solid var(--border);
-  border-radius: 12px;
-  background: #0a1322;
+  border-radius: var(--radius-sm);
+  background: var(--inset);
 }
 
 .mode-tabs button {
@@ -946,52 +950,7 @@ onUnmounted(() => {
 .mode-tabs button.active {
   background: rgba(34, 211, 238, 0.12);
   color: var(--cyan);
-  box-shadow: inset 0 0 0 1px rgba(34, 211, 238, 0.35);
-}
-
-.verdict {
-  display: flex;
-  gap: 14px;
-  align-items: flex-start;
-  padding: 16px 18px;
-  border-radius: 12px;
-  border: 1px solid var(--border);
-  background: #0a1322;
-  margin-bottom: 14px;
-}
-
-.verdict.ok {
-  border-color: rgba(52, 211, 153, 0.5);
-  background: rgba(52, 211, 153, 0.08);
-}
-
-.verdict.warn {
-  border-color: rgba(251, 191, 36, 0.5);
-  background: rgba(251, 191, 36, 0.08);
-}
-
-.verdict.bad {
-  border-color: rgba(248, 113, 113, 0.55);
-  background: rgba(248, 113, 113, 0.09);
-}
-
-.v-icon {
-  font-size: 26px;
-  line-height: 1;
-}
-
-.v-title {
-  font-size: 17px;
-  font-weight: 700;
-  margin-bottom: 4px;
-}
-
-.v-text {
-  margin: 0;
-  font-size: 13.5px;
-  line-height: 1.7;
-  color: var(--text);
-  opacity: 0.9;
+  border-color: rgba(34, 211, 238, 0.35);
 }
 
 .flow-actions {
@@ -1000,12 +959,16 @@ onUnmounted(() => {
   flex-wrap: wrap;
 }
 
+.seal-wide {
+  width: 100%;
+}
+
 .chart {
   width: 100%;
   height: 140px;
   background: #060d18;
   border: 1px solid var(--border);
-  border-radius: 10px;
+  border-radius: var(--radius-sm);
 }
 
 .legend {
@@ -1043,7 +1006,7 @@ onUnmounted(() => {
   grid-template-columns: 1fr auto 72px;
   gap: 10px;
   padding: 8px 10px;
-  background: #0a1322;
+  background: var(--inset);
   border: 1px solid var(--border);
   border-radius: 8px;
 }
@@ -1059,7 +1022,7 @@ onUnmounted(() => {
 
 .pipeline {
   border: 1px solid var(--border-strong);
-  border-radius: 12px;
+  border-radius: var(--radius-sm);
   background: #060d18;
   padding: 14px;
   margin-bottom: 16px;
@@ -1088,7 +1051,7 @@ onUnmounted(() => {
 
 .pipe-bar > div {
   height: 100%;
-  background: linear-gradient(90deg, var(--cyan), #67e8f9);
+  background: var(--cyan);
   transition: width 0.4s ease;
 }
 
@@ -1123,7 +1086,6 @@ onUnmounted(() => {
 
 .pipe-step.running .lamp {
   background: var(--amber);
-  box-shadow: 0 0 8px rgba(251, 191, 36, 0.9);
 }
 
 .pipe-step.done {
@@ -1132,7 +1094,6 @@ onUnmounted(() => {
 
 .pipe-step.done .lamp {
   background: var(--green);
-  box-shadow: 0 0 8px rgba(52, 211, 153, 0.7);
 }
 
 .pipe-step .ms {
@@ -1150,7 +1111,7 @@ onUnmounted(() => {
   position: relative;
   cursor: pointer;
   border: 1px solid var(--border);
-  border-radius: 12px;
+  border-radius: var(--radius-sm);
   padding: 16px;
   background: var(--panel);
   transition: 0.16s ease;
@@ -1217,9 +1178,9 @@ onUnmounted(() => {
 
 .opt {
   padding: 9px 14px;
-  border-radius: 10px;
+  border-radius: var(--radius-sm);
   border: 1px solid var(--border-strong);
-  background: #0a1322;
+  background: var(--inset);
   color: var(--muted);
   cursor: pointer;
   font-size: 13px;
@@ -1234,19 +1195,13 @@ onUnmounted(() => {
 .opt.active.red {
   border-color: rgba(248, 113, 113, 0.6);
   background: rgba(248, 113, 113, 0.12);
-  color: #fecaca;
+  color: var(--red);
 }
 
 .opt.active.green {
   border-color: rgba(52, 211, 153, 0.6);
   background: rgba(52, 211, 153, 0.12);
-  color: #a7f3d0;
-}
-
-.v-extra {
-  margin: 6px 0 0;
-  font-size: 12.5px;
-  color: var(--cyan);
+  color: var(--green);
 }
 
 
@@ -1265,8 +1220,8 @@ onUnmounted(() => {
   padding: 10px 11px 9px;
   text-align: left;
   border: 1px solid var(--border);
-  border-radius: 10px;
-  background: #0a1322;
+  border-radius: var(--radius-sm);
+  background: var(--inset);
   color: var(--text);
   cursor: pointer;
   transition: 0.16s ease;
@@ -1307,12 +1262,12 @@ onUnmounted(() => {
 }
 
 .sample-card.normal .s-badge {
-  color: #a7f3d0;
+  color: var(--green);
   background: rgba(52, 211, 153, 0.14);
 }
 
 .sample-card.anomaly .s-badge {
-  color: #fecaca;
+  color: var(--red);
   background: rgba(248, 113, 113, 0.14);
 }
 
@@ -1330,7 +1285,7 @@ onUnmounted(() => {
 .step {
   margin-top: 18px;
   padding-top: 16px;
-  border-top: 1px dashed #1d2b45;
+  border-top: 1px dashed var(--border);
 }
 
 .step-head {
@@ -1350,7 +1305,7 @@ onUnmounted(() => {
   font-family: var(--mono);
   color: var(--dim);
   border: 1px solid var(--border-strong);
-  background: #0a1322;
+  background: var(--inset);
 }
 
 .step.done .step-no {
@@ -1391,8 +1346,8 @@ onUnmounted(() => {
   padding: 12px;
   text-align: left;
   border: 1px solid var(--border);
-  border-radius: 11px;
-  background: #0a1322;
+  border-radius: var(--radius-sm);
+  background: var(--inset);
   cursor: pointer;
   transition: 0.16s ease;
 }
@@ -1424,19 +1379,19 @@ onUnmounted(() => {
 }
 
 .v-result.bad {
-  color: #fca5a5;
+  color: var(--red);
 }
 
 .v-result.ok {
-  color: #a7f3d0;
+  color: var(--green);
 }
 
 .verdict-result {
   margin: 16px 0 0 36px;
   padding: 14px 16px;
-  border-radius: 12px;
+  border-radius: var(--radius-sm);
   border: 1px solid var(--border-strong);
-  background: #0a1322;
+  background: var(--inset);
 }
 
 .verdict-result.refuse,
@@ -1464,11 +1419,11 @@ onUnmounted(() => {
 
 .verdict-result.refuse .vr-level,
 .verdict-result.artifact .vr-level {
-  color: #fca5a5;
+  color: var(--red);
 }
 
 .verdict-result.pass .vr-level {
-  color: #a7f3d0;
+  color: var(--green);
 }
 
 .vr-risk {

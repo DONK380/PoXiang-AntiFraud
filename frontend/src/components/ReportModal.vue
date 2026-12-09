@@ -12,6 +12,11 @@ const emit = defineEmits(["close"]);
 
 const copied = ref(false);
 
+// 平铺四段：结论区（一句话 / 通俗要点 / 建议）在前，技术区（哈希链等）在后，用分隔线隔开。
+// 不折叠：@media print 下 <details> 收起的内容不会被打印。
+const headline = computed(() => props.sections.filter((sec) => !sec.tech));
+const technical = computed(() => props.sections.filter((sec) => sec.tech));
+
 const plainText = computed(() => {
   const head = [
     `破相 PoXiang · ${props.title}`,
@@ -56,7 +61,14 @@ function printReport() {
           </div>
         </div>
 
-        <section v-for="(sec, i) in sections" :key="i">
+        <section v-for="(sec, i) in headline" :key="'h' + i">
+          <h4>{{ sec.title }}</h4>
+          <p v-for="(line, j) in sec.lines" :key="j">{{ line }}</p>
+        </section>
+
+        <div v-if="technical.length || hash" class="rep-sep"></div>
+
+        <section v-for="(sec, i) in technical" :key="'t' + i">
           <h4>{{ sec.title }}</h4>
           <p v-for="(line, j) in sec.lines" :key="j">{{ line }}</p>
         </section>
@@ -66,7 +78,7 @@ function printReport() {
           <div class="mono hash">{{ hash }}</div>
         </div>
 
-        <p class="foot">本报告由破相 PoXiang v5.0 自动生成，数据来自本地检测与会话记录，仅供内部取证参考。</p>
+        <p class="foot">本报告由破相 PoXiang v5.1 自动生成，数据来自本地检测与会话记录，仅供内部取证参考。</p>
       </div>
 
       <div class="actions no-print">
@@ -136,6 +148,12 @@ function printReport() {
 .doc-meta {
   font-size: 12px;
   color: #5a6b85;
+}
+
+.rep-sep {
+  height: 1px;
+  background: #d5dfec;
+  margin: 18px 0 8px;
 }
 
 section h4 {
