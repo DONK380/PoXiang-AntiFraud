@@ -7,6 +7,15 @@ const props = defineProps({
   title: { type: String, default: "取证报告" },
   sections: { type: Array, default: () => [] },
   hash: { type: String, default: "" },
+  // 哈希盒标题：默认按「链头」说清楚它是什么；调用方可传入更明确的说法
+  // （例如「证据链当前链头（非本次检测结果）」），避免和「未生成存证指纹」并排时被误读成
+  // "本次结果已存证"。不传时行为与改动前一致，向后兼容。
+  hashLabel: { type: String, default: "SHA-256 链头指纹" },
+  // meta 约定（全部可选）：
+  //   reportId 报告编号 / time 检测时间 / type 检测类型 / evidence 存证状态
+  // time + type + evidence 三者给全时，弹窗顶部留痕行与页面级留痕行（composables/verdict.js
+  // 的 complianceLineOf）**逐字一致**：同样的顺序、同样的标签、同样的「  ·  」分隔符。
+  // 只传 reportId 的老调用方（EvidenceView）仍渲染「生成时间 · 编号」两要素，显示不被破坏。
   meta: { type: Object, default: () => ({}) },
   // 风控处置标签：渲染在「下一步建议」段落上方，与四区页面口径一致
   riskAction: { type: String, default: "" },
@@ -25,15 +34,32 @@ const copied = ref(false);
 const headline = computed(() => props.sections.filter((sec) => !sec.tech));
 const technical = computed(() => props.sections.filter((sec) => sec.tech));
 
+// 报告顶部留痕行。有检测时间（说明这是某次检测的报告）时按「报告编号 / 检测时间 / 类型 / 存证状态」
+// 四要素排，**顺序与分隔符和页面级 complianceLineOf 完全一致**，保证页面上看到的那一行和弹窗里
+// 那一行逐字相同；没有检测时间（EvidenceView 这类"现场生成"的报告）才回到「生成时间 · 编号」。
+const metaLine = computed(() => {
+  const meta = props.meta || {};
+  if (meta.time) {
+    const parts = [`报告编号 ${meta.reportId || "—"}`, `检测时间 ${meta.time}`];
+    if (meta.type) parts.push(meta.type);
+    if (meta.evidence) parts.push(meta.evidence);
+    return parts.join("  ·  ");
+  }
+  const parts = [`生成时间 ${new Date().toLocaleString()}`, `编号 ${meta.reportId || "—"}`];
+  if (meta.type) parts.push(`类型 ${meta.type}`);
+  if (meta.evidence) parts.push(`存证状态 ${meta.evidence}`);
+  return parts.join(" · ");
+});
+
 const plainText = computed(() => {
   const head = [
     `破相 PoXiang · ${props.title}`,
-    `生成时间：${new Date().toLocaleString()}`,
-    `报告编号：${props.meta.reportId || "—"}`,
+    // 复制/打印兜底文本与弹窗顶部同源，避免两处口径漂移
+    ...metaLine.value.split(/\s+·\s+/),
     ""
   ];
   const body = props.sections.flatMap((sec) => [sec.title, ...sec.lines, ""]);
-  const tail = props.hash ? [`SHA-256 链头：${props.hash}`, ""] : [];
+  const tail = props.hash ? [`${props.hashLabel}：${props.hash}`, ""] : [];
   return [...head, ...body, ...tail].join("\n");
 });
 
@@ -60,9 +86,7 @@ function printReport() {
         <div class="doc-head">
           <div class="stamp">PoXiang · 反诈取证</div>
           <h2>{{ title }}</h2>
-          <div class="doc-meta">
-            生成时间 {{ new Date().toLocaleString() }} · 编号 {{ meta.reportId || "—" }}
-          </div>
+          <div class="doc-meta">{{ metaLine }}</div>
         </div>
 
         <section v-for="(sec, i) in headline" :key="'h' + i">
@@ -81,7 +105,7 @@ function printReport() {
         </section>
 
         <div v-if="hash" class="hash-box">
-          <div class="dim">SHA-256 链头指纹（可用于比对完整性）</div>
+          <div class="dim">{{ hashLabel }}</div>
           <div class="mono hash">{{ hash }}</div>
         </div>
 

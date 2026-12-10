@@ -7,16 +7,18 @@
 设计约束（面试演示 / 离线环境必须能跑）：
 1. **仅标准库**：只用 subprocess / json / re / sqlite3，不 import requests、pytest 等第三方
 2. **不依赖网络**：不装包、不请求外网
-3. 顺序跑四项，任一项 FAIL **也继续跑完其余项**，最后才决定退出码（0 全过 / 1 有失败）
+3. 顺序跑五项，任一项 FAIL **也继续跑完其余项**，最后才决定退出码（0 全过 / 1 有失败）
 4. 每项有超时上限，超时记 FAIL 并继续
 5. 子进程解释器优先用项目 .venv（依赖装在 .venv 里），报告开头会打印实际用的解释器
 
-四项被测项与判据：
+五项被测项与判据：
     ① scripts/validate_kb.py        退出码 0 + 末行「校验通过：N 条，M 类，无重复。」
     ② python -m pytest tests -q     退出码 0 + 输出含「N passed」且无 failed / error
     ③ scripts/clean_and_seed_db.py  退出码恒 0，只能看 JSON：inserted == 0 且 total_in_db 与运行前基线一致
                                     （--force 会 DELETE 全表，本脚本绝不传）
     ④ npm run build（cwd=frontend） 退出码 0 + 输出含「✓ built in Xs」
+    ⑤ frontend/src/views/EvidenceView.vue 静态文本检查：不得出现前端自造编号 `EVID-`
+                                    （编号必须来自后端 judicial_evidences.id → PX-日期-id）
 
 注意：第 ② 步跑全量 pytest 会经 TestClient 触发 lifespan → clean_and_seed，**会写 data/poxiang.db**，
 这是项目既有行为（不是本脚本引入的）。
@@ -53,6 +55,11 @@ TIMEOUT_NPM = 180
 EXCERPT_MAX_LINES = 20
 EXCERPT_MAX_BYTES = 4096
 _ANSI = re.compile(r"\x1b\[[0-9;]*m")  # vite 构建输出带颜色码，落盘前去掉
+
+# ⑤ 前端编号约定：证据编号只能由后端 judicial_evidences.id 生成（PX-YYYYMMDD-NNNNNN），
+# 前端自造的 EVID-xxx 说明有人又开了一套编号，与后端口径打架。
+FRONTEND_EVIDENCE_VIEW = FRONTEND_DIR / "src" / "views" / "EvidenceView.vue"
+_EVID_LITERAL = re.compile(r"evid-", re.IGNORECASE)
 
 
 # ---------------------------------------------------------------------------
@@ -362,6 +369,55 @@ def check_frontend_build() -> Dict[str, Any]:
     return _check("前端构建", cmd_text, code, ok, duration, summary, output)
 
 
+def check_frontend_evidence_naming() -> Dict[str, Any]:
+    """⑤ 前端编号约定：EvidenceView.vue 不得再出现前端自造的证据编号 `EVID-...`。
+
+    只做纯静态文本检查（读文件 + 正则），不跑 Node、不依赖网络。
+    目标文件不存在也记 FAIL —— 静默跳过等于把回归放过去了。
+    """
+    cmd_text = "grep -in evid- frontend/src/views/EvidenceView.vue"
+    target = FRONTEND_EVIDENCE_VIEW
+    if not target.is_file():
+        return _check(
+            "前端编号约定",
+            cmd_text,
+            None,
+            False,
+            0.0,
+            "目标文件不存在",
+            "{} 不存在（检查目标是硬约定，缺文件不能当通过）".format(target.as_posix()),
+        )
+
+    try:
+        text = target.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        return _check("前端编号约定", cmd_text, None, False, 0.0, "读取失败", "读取失败：{}".format(exc))
+
+    hits = [
+        (lineno, line.strip())
+        for lineno, line in enumerate(text.splitlines(), 1)
+        if _EVID_LITERAL.search(line)
+    ]
+    if hits:
+        summary = "{} 处前端自造编号".format(len(hits))
+        # 末行必须带行号：_print_row 在 FAIL 时只补打日志最后一行
+        log = "\n".join("{}:{} {}".format(target.name, lineno, line) for lineno, line in hits[:10])
+        log += "\n命中行号：{}（证据编号请改用后端返回的 PX-日期-id）".format(
+            "、".join(str(lineno) for lineno, _ in hits)
+        )
+        return _check("前端编号约定", cmd_text, 1, False, 0.0, summary, log)
+
+    return _check(
+        "前端编号约定",
+        cmd_text,
+        0,
+        True,
+        0.0,
+        "无 EVID- 字面量",
+        "{} 未出现 EVID- 字面量，编号统一走后端 PX-日期-id".format(target.name),
+    )
+
+
 # ---------------------------------------------------------------------------
 # 主流程
 # ---------------------------------------------------------------------------
@@ -404,7 +460,7 @@ def main() -> int:
     python, python_origin = _pick_python()
     started = time.time()
 
-    print("破相 PoXiang · 一键离线验收（4 项离线必过项）")
+    print("破相 PoXiang · 一键离线验收（5 项离线必过项）")
     print("解释器：{}（{}）".format(python.as_posix(), python_origin))
     print("项目根：{}".format(PROJECT_ROOT.as_posix()))
     print("提示：回归测试会经 TestClient 触发 lifespan → clean_and_seed，会写 data/poxiang.db")
@@ -417,6 +473,7 @@ def main() -> int:
         lambda: check_pytest(python),
         lambda: check_seed_idempotent(python),
         check_frontend_build,
+        check_frontend_evidence_naming,
     )
     for step in steps:
         try:

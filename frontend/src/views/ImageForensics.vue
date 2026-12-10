@@ -13,6 +13,7 @@ import {
   sufficiencyOf
 } from "../composables/verdict";
 import { copyToClipboard } from "../composables/useClipboard";
+import ReportModal from "../components/ReportModal.vue";
 
 const router = useRouter();
 
@@ -119,8 +120,14 @@ const scoreText = computed(() => (level.value === "insufficient" ? "暂无法判
 
 const reportId = computed(() => result.value?.request_id || "");
 const kindLabel = "图片截图鉴伪";
+// 页面留痕行与弹窗留痕行共用同一份口径，保证两处逐字一致
 const complianceLine = computed(() =>
-  complianceLineOf({ reportId: reportId.value, detectedAt: result.value?.detected_at, kindLabel })
+  complianceLineOf({
+    reportId: reportId.value,
+    detectedAt: result.value?.detected_at,
+    kindLabel,
+    evidenceState
+  })
 );
 const copySummary = computed(() => {
   if (!result.value) return "";
@@ -137,6 +144,45 @@ const pdfUrl = computed(() =>
   reportId.value ? `/api/v1/report/pdf?kind=image&request_id=${encodeURIComponent(reportId.value)}` : ""
 );
 const copied = ref(false);
+const reportOpen = ref(false);
+
+// 图片结果里没有哈希字段时如实传空串，不前端编造指纹
+const reportHash = computed(() => result.value?.hash || "");
+// 存证状态按事实写：/api/v1/detect/image 只把结果写进 image_detections 检测记录表
+// （无 hash / prev_hash 字段），**不写** judicial_evidences 证据链；只有用户点「一键固化到
+// 司法举证」才会新增一块证据。因此本次检测结果就是「未生成存证指纹」，不能拿证据链的
+// 链头哈希冒充本次存证（链头是别人的块，对不上）。
+const evidenceState = "未生成存证指纹";
+
+// 与视频 / 蜜罐共用 ReportModal 的四段口径：结论区在前、技术区在后
+const reportSections = computed(() => {
+  if (!result.value) return [];
+  const r = result.value;
+  const points = Array.isArray(r.points) ? r.points.filter(Boolean) : [];
+  const forensicLines = points.length
+    ? points.slice(0, 6)
+    : [
+        `ELA 分块差异 ${r.ela?.block_ratio} 倍（≥5 需复核，≥8 高度可疑）`,
+        `EXIF ${r.exif?.present ? "存在" : "缺失"}${r.exif?.traces?.length ? `，含 ${r.exif.traces.join("、")}` : ""}，相机 ${r.exif?.camera || "缺失"}`,
+        `人脸 ${r.face?.count ?? 0} 张，高频能量 ${r.face?.hf_ratio ?? "—"}`,
+        `图文要素：${(r.content?.elements || []).join("；") || "无"}`
+      ];
+  return [
+    { title: "一句话结论", lines: [banner.value.title] },
+    { title: "通俗分析要点", lines: why.value },
+    { title: "下一步建议", lines: actions.value },
+    {
+      title: "检测摘要",
+      tech: true,
+      lines: [
+        `检材：${r.filename || r.request_id}（${r.image?.width}×${r.image?.height} · ${r.image?.size_kb} KB）`,
+        `检测时间：${r.detected_at || "—"}，请求号 ${r.request_id}`,
+        `结论：${r.verdict}，风险分 ${r.risk_score}`
+      ]
+    },
+    { title: "图片取证要点", tech: true, lines: forensicLines }
+  ];
+});
 
 async function copyConclusion() {
   const ok = await copyToClipboard(copySummary.value);
@@ -291,6 +337,7 @@ onMounted(loadSamples);
           <button class="btn ghost" @click="copyConclusion">
             {{ copied ? "✅ 已复制" : "📋 一键复制简明结论" }}
           </button>
+          <button class="btn ghost" @click="reportOpen = true">📄 查看完整报告</button>
           <a
             v-if="pdfUrl"
             :href="pdfUrl"
@@ -366,6 +413,25 @@ onMounted(loadSamples);
       </p>
     </div>
   </div>
+
+  <ReportModal
+    :open="reportOpen"
+    title="图片截图鉴伪完整取证报告"
+    :sections="reportSections"
+    :hash="reportHash"
+    hash-label="证据链当前链头（非本次检测结果）"
+    :meta="{
+      reportId: result?.request_id,
+      time: result?.detected_at || '—',
+      type: kindLabel,
+      evidence: evidenceState
+    }"
+    :risk-action="result ? riskActionOf(level) : ''"
+    :risk-tone="level"
+    :summary="copySummary"
+    :pdf-url="pdfUrl"
+    @close="reportOpen = false"
+  />
 </template>
 
 <style scoped>

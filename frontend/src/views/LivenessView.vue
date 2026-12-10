@@ -514,8 +514,17 @@ const reportSections = computed(() => {
 // 合规留痕 / 结论复制 / 服务端 PDF：数据全部来自后端返回值，前端只负责拼展示
 const reportId = computed(() => result.value?.request_id || "");
 const kindLabel = "视频活体鉴伪";
+// 存证状态按事实写：视频检测只落 video_detections 检测记录表（无 hash 字段），不写
+// judicial_evidences 证据链；证据链要用户点「一键固化」才新增一块。弹窗里那个哈希盒
+// 明确标了「链头指纹」，是整条链的锚点，不能拿它冒充**本次**结果的存证。
+const evidenceState = "未生成存证指纹";
 const complianceLine = computed(() =>
-  complianceLineOf({ reportId: reportId.value, detectedAt: result.value?.detected_at, kindLabel })
+  complianceLineOf({
+    reportId: reportId.value,
+    detectedAt: result.value?.detected_at,
+    kindLabel,
+    evidenceState
+  })
 );
 const copySummary = computed(() => {
   if (!result.value || !plain.value) return "";
@@ -975,7 +984,13 @@ onUnmounted(() => {
     title="活体鉴伪完整取证报告"
     :sections="reportSections"
     :hash="reportHash"
-    :meta="{ reportId: result?.request_id }"
+    hash-label="证据链当前链头（非本次检测结果）"
+    :meta="{
+      reportId: result?.request_id,
+      time: result?.detected_at || '—',
+      type: kindLabel,
+      evidence: evidenceState
+    }"
     :risk-action="plain ? riskActionOf(plain.level) : ''"
     :risk-tone="plain?.level || ''"
     :summary="copySummary"

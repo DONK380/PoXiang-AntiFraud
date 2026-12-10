@@ -373,7 +373,10 @@ class _NumberedCanvas(rl_canvas.Canvas if REPORTLAB_AVAILABLE else object):
         self.drawString(42, 812, "报告编号 {}".format(header.get("report_id") or "—"))
         self.drawRightString(right, 812, "检测时间 {}".format(header.get("detected_at") or "—"))
         self.drawString(42, 801, "检测类型 {}".format(header.get("kind") or "综合鉴伪"))
-        self.drawRightString(right, 801, "存证状态 {}".format(header.get("evidence") or "待生成"))
+        # 标签用「报告完整性」而不是「存证状态」：这行说的是**这份 PDF 的要素哈希**，
+        # 与"本次检测结果是否写入司法证据链"（页面留痕行那个「未生成存证指纹」）是两件事，
+        # 同一个标签表达两件不同的事会让人以为系统自相矛盾。
+        self.drawRightString(right, 801, "报告完整性 {}".format(header.get("integrity") or "待生成"))
 
     def _draw_footer(self, total: int) -> None:
         self.setFont(CJK_FONT, 8)
@@ -745,8 +748,10 @@ def _generate_and_archive_pdf(report: Dict) -> Dict:
         "kind": {"video": "视频活体鉴伪", "image": "图片截图鉴伪", "honeypot": "蜜罐会话反制"}.get(
             str(payload.get("kind") or ""), "综合鉴伪"
         ),
-        # payload_hash 必定在生成时算出，故常态是「已生成」；只有 reportlab 降级才写待生成
-        "evidence": "已生成 SHA-256 防篡改指纹" if payload_hash else "待生成",
+        # payload_hash 必定在生成时算出，故常态是「已生成」；只有 reportlab 降级才写待生成。
+        # 口径：这里说的是**这份 PDF 文件**的要素指纹（报告完整性），不等于"本次检测结果
+        # 已写入司法证据链"（那件事由页面留痕行的「未生成存证指纹」表达）。
+        "integrity": "已生成 SHA-256 指纹" if payload_hash else "待生成",
     }
     doc.build(story, canvasmaker=functools.partial(_NumberedCanvas, header=header))
     data = buf.getvalue()

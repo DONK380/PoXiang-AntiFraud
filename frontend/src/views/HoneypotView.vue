@@ -279,8 +279,16 @@ const actions = computed(() => actionsOf(level.value));
 // 合规留痕 / 复制 / PDF：report_id、检测时间都取后端返回值（会话级编号，首轮固定）
 const reportId = computed(() => result.value?.report_id || "");
 const kindLabel = "蜜罐会话反制";
+// 存证状态按事实写：会话记录只落 honeypot_logs 表（无 hash 字段），不写 judicial_evidences
+// 证据链；证据链要用户点固化才新增一块，且那一块是独立的文本摘要，不对应"本次会话已存证"。
+const evidenceState = "未生成存证指纹";
 const complianceLine = computed(() =>
-  complianceLineOf({ reportId: reportId.value, detectedAt: result.value?.detected_at, kindLabel })
+  complianceLineOf({
+    reportId: reportId.value,
+    detectedAt: result.value?.detected_at,
+    kindLabel,
+    evidenceState
+  })
 );
 const copySummary = computed(() => {
   if (!result.value) return "";
@@ -580,7 +588,7 @@ onMounted(scrollToEnd);
           </div>
           <p v-else class="dim">本轮无 MCP 调用</p>
 
-          <template v-if="result.trace.length">
+          <template v-if="result.trace?.length">
             <div class="divider"></div>
             <h3>状态流转 · 最近一轮</h3>
             <div class="log">
@@ -614,7 +622,13 @@ onMounted(scrollToEnd);
     title="蜜罐反制完整取证报告"
     :sections="reportSections"
     :hash="reportHash"
-    :meta="{ reportId: reportId || sessionId }"
+    hash-label="证据链当前链头（非本次检测结果）"
+    :meta="{
+      reportId,
+      time: result?.detected_at || '—',
+      type: kindLabel,
+      evidence: evidenceState
+    }"
     :risk-action="result ? riskActionOf(level) : ''"
     :risk-tone="level"
     :summary="copySummary"

@@ -230,7 +230,7 @@ export function complianceLineOf({ reportId, detectedAt, kindLabel, evidenceStat
     `报告编号 ${reportId || "—"}`,
     `检测时间 ${detectedAt || "—"}`,
     kindLabel || "反诈鉴伪",
-    evidenceState || "已生成 SHA-256 防篡改指纹"
+    evidenceState || "未生成存证指纹"
   ].join("  ·  ");
 }
 
