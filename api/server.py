@@ -288,7 +288,13 @@ _warn_if_admin_open()
 def _apply_security_headers(response):
     """统一注入基础安全响应头（正常响应与限流拒绝两条路径共用）。"""
     response.headers["X-Content-Type-Options"] = "nosniff"
-    response.headers["X-Frame-Options"] = "DENY"
+    # 用 CSP frame-ancestors 而不是 X-Frame-Options: DENY。
+    # 魔搭 Studio 是以 iframe 嵌入本应用的，DENY 会让整个页面变成"被阻止"的图标
+    # （浏览器对被 frame 拒绝的默认表现），线上表现为空间打不开但容器其实活着。
+    # frame-ancestors 能指定允许的父级域名，防护等价而不会一刀切封掉嵌入。
+    response.headers["Content-Security-Policy"] = (
+        "frame-ancestors 'self' https://modelscope.cn https://*.modelscope.cn https://*.ms.show"
+    )
     response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
     return response
 

@@ -349,11 +349,22 @@ def test_图片鉴伪_拒绝伪造后缀的非图片内容(client):
 
 
 def test_响应头包含基础安全头(client):
-    """所有响应都应带 nosniff / DENY / strict-origin-when-cross-origin。"""
+    """nosniff / 可嵌入的 CSP / strict-origin-when-cross-origin。
+
+    刻意不断言 ``X-Frame-Options: DENY``：魔搭 Studio 是以 iframe 嵌入本应用的，
+    DENY 会让线上空间显示成"被阻止"的图标（2026-12-11 实际踩过，容器活着但页面打不开）。
+    防点击劫持改由 CSP frame-ancestors 承担，只放行自己与魔搭域名。
+    """
     r = client.get("/health")
 
     assert r.headers["x-content-type-options"] == "nosniff"
-    assert r.headers["x-frame-options"] == "DENY"
+    csp = r.headers.get("content-security-policy", "")
+    assert "frame-ancestors" in csp
+    assert "modelscope.cn" in csp, "魔搭 Studio 用 iframe 嵌入，CSP 必须放行其域名"
+    assert "x-frame-options" not in r.headers, (
+        "不要同时下发 X-Frame-Options：它与 CSP frame-ancestors 冲突，"
+        "且 DENY/SAMEORIGIN 都会封掉魔搭的 iframe 嵌入"
+    )
     assert r.headers["referrer-policy"] == "strict-origin-when-cross-origin"
 
 
@@ -431,8 +442,8 @@ def test_限流_公网peer伪造XFF无效且内网peer正常采信(monkeypatch):
         assert rejected.headers.get("x-content-type-options") == "nosniff", (
             "429 拒绝响应漏了 X-Content-Type-Options：{}".format(dict(rejected.headers))
         )
-        assert rejected.headers.get("x-frame-options") == "DENY", (
-            "429 拒绝响应漏了 X-Frame-Options：{}".format(dict(rejected.headers))
+        assert "modelscope.cn" in rejected.headers.get("content-security-policy", ""), (
+            "429 拒绝响应漏了放行魔搭嵌入的 CSP：{}".format(dict(rejected.headers))
         )
         assert rejected.headers.get("retry-after") == "60", (
             "429 拒绝响应漏了 Retry-After: 60：{}".format(dict(rejected.headers))
