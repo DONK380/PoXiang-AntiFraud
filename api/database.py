@@ -14,12 +14,16 @@
 
 from __future__ import annotations
 
+import logging
 import os
 from pathlib import Path
 from typing import Generator, Optional
 
 from sqlalchemy import create_engine, text
+from sqlalchemy.engine.url import make_url
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
+
+logger = logging.getLogger("poxiang.db")
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 DATA_DIR = PROJECT_ROOT / "data"
@@ -92,12 +96,67 @@ def _add_missing_columns() -> None:
                 pass
 
 
+_EVIDENCE_PREV_INDEX = "ux_judicial_evidences_prev_hash"
+
+
+def _ensure_evidence_unique_prev() -> None:
+    """prev_hash 唯一：并发追加时第二个事务会撞约束，由 evidence_add 重试。
+
+    比 ``SELECT ... FOR UPDATE`` 可靠 —— 尾部追加场景锁不住「还没插入的行」，
+    表空时更是无行可锁（两个事务都读到 GENESIS）。唯一索引让分叉从
+    「静默脏数据」变成「可捕获的 IntegrityError」，再由上层重试收敛。
+
+    ``create_all`` 只建新表，老库不会自动加约束，所以这里显式补一次。
+    """
+    try:
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS {} ON judicial_evidences(prev_hash)".format(
+                        _EVIDENCE_PREV_INDEX
+                    )
+                )
+            )
+    except Exception:  # 老库若已有重复数据，索引建不起来也不能让服务起不来
+        logger.exception("prev_hash 唯一索引创建失败")
+        return
+    _verify_evidence_unique_prev()
+
+
+def _verify_evidence_unique_prev() -> None:
+    """确认唯一索引真的存在 —— 它是证据链并发保护的最后一层。
+
+    为什么必须单独确认：``_ensure_evidence_unique_prev`` 的异常被吞掉（不能让服务起不来），
+    而模型里又刻意没有 ``unique=True``（避免建出两个同列唯一索引）。两条叠加的结果是：
+    索引一旦没建出来，证据链就只剩 ``_EVIDENCE_LOCK``（仅单进程）与 PG advisory lock
+    （需 PG）两层，**SQLite 多进程/多副本场景下会静默分叉**。
+
+    这里用 ERROR 级日志把这件事喊出来。不在这里 raise 的原因：``init_db`` 的调用方
+    （``api.server.lifespan``）把异常整体 try/except 掉了，raise 并不会阻止服务开始接流量，
+    只会让日志更难读。真正需要硬性 fail-fast 时应改 lifespan 的降级策略，不在本函数职责内。
+    """
+    from sqlalchemy import inspect as sa_inspect
+
+    try:
+        names = {idx["name"] for idx in sa_inspect(engine).get_indexes("judicial_evidences")}
+    except Exception:
+        logger.exception("读取 judicial_evidences 索引清单失败，无法确认 prev_hash 唯一索引")
+        return
+    if _EVIDENCE_PREV_INDEX not in names:
+        logger.error(
+            "prev_hash 唯一索引 %s 缺失：证据链第三层并发保护未生效"
+            "（SQLite 多进程/多副本下链可能静默分叉），请检查建表权限与库内重复数据",
+            _EVIDENCE_PREV_INDEX,
+        )
+
+
 def init_db() -> None:
-    """建表（幂等），并给老库补齐本轮新增列。"""
+    """建表（幂等），并给老库补齐本轮新增列与唯一索引。"""
     from api import models  # noqa: F401  —— 触发模型注册
 
     Base.metadata.create_all(bind=engine)
     _add_missing_columns()
+    _ensure_evidence_unique_prev()
 
 
 def get_db() -> Generator[Session, None, None]:
@@ -109,12 +168,28 @@ def get_db() -> Generator[Session, None, None]:
         db.close()
 
 
+def _safe_db_target() -> str:
+    """给前端展示的数据库位置：永不含用户名与密码。
+
+    ``DATABASE_URL`` 在 PostgreSQL 下形如 ``postgresql+psycopg://user:pass@host:5432/db``，
+    原实现直接把 scheme 剥掉返回，等于把生产库账号密码挂在 ``/health`` 上。
+    这里只回 host:port/database 三元组，SQLite 一律模糊成 ``sqlite (local)``（不回显绝对路径）。
+    """
+    if IS_SQLITE:
+        return "sqlite (local)"
+    try:
+        u = make_url(DATABASE_URL)
+        return "{}:{}/{}".format(
+            u.host or "unknown", u.port or 5432, (u.database or "").lstrip("/")
+        )
+    except Exception:
+        return "postgresql (配置不可解析)"
+
+
 def ping() -> dict:
     """连接探针：给观测台展示数据库状态。"""
     info = {
-        "url": DATABASE_URL.replace(DATABASE_URL.split("://")[0] + "://", "", 1)
-        if "://" in DATABASE_URL
-        else DATABASE_URL,
+        "url": _safe_db_target(),
         "driver": "sqlite" if IS_SQLITE else "postgresql",
         "ok": False,
     }
@@ -123,7 +198,8 @@ def ping() -> dict:
             conn.execute(text("SELECT 1"))
         info["ok"] = True
     except Exception as exc:  # 探针失败不影响主流程
-        info["error"] = "{}: {}".format(type(exc).__name__, exc)
+        # 只记异常类型：驱动层的报错原文常带完整连接串（含密码），不能回给前端
+        info["error"] = type(exc).__name__
     return info
 
 

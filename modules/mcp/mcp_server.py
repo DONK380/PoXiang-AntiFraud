@@ -21,6 +21,7 @@ import io
 import ipaddress
 import json
 import re
+import socket
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -107,26 +108,103 @@ def _mask_account(target: str) -> str:
     return target
 
 
-def _is_public_http_url(url: str) -> tuple:
-    """基础校验：只允许 http(s)，且不允许指向内网 / 本机，避免 SSRF。"""
+# 判定为「不可信出口」的地址属性：命中任一即拒绝，覆盖云元数据、内网、本机与组播。
+# 注意这只是为了给出更友好的中文原因；真正的闸门是下面的 ``is_global`` 正向判定。
+_BLOCKED_IP_FLAGS = (
+    ("is_private", "内网地址"),
+    ("is_loopback", "本机回环地址"),
+    ("is_link_local", "链路本地地址（含 169.254.169.254 云元数据）"),
+    ("is_multicast", "组播地址"),
+    ("is_reserved", "保留地址"),
+    ("is_unspecified", "未指定地址"),
+)
+
+
+def _blocked_ip_reason(addr: "ipaddress._BaseAddress") -> str:
+    """返回该 IP 被拒的中文原因；公网地址返回空串。
+
+    黑名单属性（``is_private`` 等）不足以覆盖全部内网段：``100.64.0.0/10``（CGNAT /
+    云厂商内部服务网段）六个 flag 全不命中却绝不该出站，``198.18.0.0/15``、
+    ``192.0.0.0/24`` 同理。所以这里改成 fail-closed 的正向判定 —— 只有
+    ``is_global`` 为真才算公网，未知边界一律拒绝。
+    """
+    for attr, label in _BLOCKED_IP_FLAGS:
+        if getattr(addr, attr, False):
+            return label
+    if not addr.is_global:
+        return "非公网地址"
+    return ""
+
+
+def _is_public_http_url(url: str, require_https: bool = False) -> tuple:
+    """校验出站 URL 只能指向公网 http(s)，避免 SSRF。
+
+    返回 ``(ok, reason)``，``reason`` 是可直接展示给用户的中文原因。
+
+    只做字面量检查是不够的：``evil.com`` 完全可以解析到 ``127.0.0.1`` 或
+    ``169.254.169.254``，所以这里必须 ``getaddrinfo`` 拿到全部 A/AAAA 记录并逐个判属性。
+    注意本函数会阻塞（DNS 解析），异步调用方要放进线程池。
+    """
     try:
         parsed = urlparse(url)
     except Exception:
         return False, "URL 无法解析"
-    if parsed.scheme not in ("http", "https"):
-        return False, "仅支持 http/https"
+
+    scheme = (parsed.scheme or "").lower()
+    allowed_schemes = ("https",) if require_https else ("http", "https")
+    if scheme not in allowed_schemes:
+        return False, "仅支持 https" if require_https else "仅支持 http/https"
+
     host = (parsed.hostname or "").strip()
     if not host:
         return False, "缺少主机名"
-    if host in ("localhost", "localhost.localdomain"):
+    if host == "localhost" or host.endswith(".localhost") or host == "localhost.localdomain":
         return False, "不允许指向本机"
+
+    # 字面量 IP 先直接判：省一次 DNS，也让报错更准确
+    literal_ip = None
+    try:
+        literal_ip = ipaddress.ip_address(host.split("%")[0])
+    except ValueError:
+        literal_ip = None
+    if literal_ip is not None:
+        reason = _blocked_ip_reason(literal_ip)
+        if reason:
+            return False, "不允许指向{}（{}）".format(reason, literal_ip)
+
+    # 保留原有的内网段正则：域名解析被本地 hosts / DNS 污染时仍有一道字面量兜底
     if re.match(r"^(127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)", host):
         return False, "不允许指向内网地址"
+
     try:
-        if ipaddress.ip_address(host).is_private:
-            return False, "不允许指向内网地址"
+        # urlparse 的 .port 对越界或非数字端口抛 ValueError（:99999 / :abc），
+        # 必须在自己的 try 里收住：否则普通用户误输入一个坏端口就能把 500 抛给调用方
+        port = parsed.port or (443 if scheme == "https" else 80)
     except ValueError:
-        pass
+        return False, "端口号不合法"
+
+    try:
+        addrs = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except (socket.gaierror, OSError):
+        return False, "域名无法解析"
+    except Exception:
+        return False, "域名解析失败"
+    if not addrs:
+        return False, "域名无可用地址"
+
+    for info in addrs:
+        sockaddr = info[4] if len(info) > 4 else ()
+        if not sockaddr:
+            continue
+        raw_ip = str(sockaddr[0]).split("%")[0]  # 去掉 IPv6 scope id（fe80::1%eth0）
+        try:
+            addr = ipaddress.ip_address(raw_ip)
+        except ValueError:
+            return False, "域名解析结果不是合法 IP：{}".format(raw_ip)
+        reason = _blocked_ip_reason(addr)
+        if reason:
+            return False, "不允许指向{}（{} 解析到 {}）".format(reason, host, raw_ip)
+
     return True, "ok"
 
 
@@ -206,7 +284,9 @@ def _send_emergency_alert(
     payload = _build_payload(channel, text)
     started = _now()
     try:
-        resp = requests.post(webhook_url.strip(), json=payload, timeout=6.0)
+        # 不跟随跳转：上面的校验只覆盖首跳 URL，若允许 302 就能跳到 169.254.169.254 等内网目标。
+        # 因此 3xx 一律按投递失败处理（ok 判定本身就是 2xx）。
+        resp = requests.post(webhook_url.strip(), json=payload, timeout=6.0, allow_redirects=False)
         elapsed = int((_now() - started).total_seconds() * 1000)
         ok = 200 <= resp.status_code < 300
         return {

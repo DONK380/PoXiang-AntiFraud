@@ -21,32 +21,39 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import hmac
+import ipaddress
 import json
 import logging
 import os
 import sys
 import tempfile
+import threading
 import time
 import uuid
+from collections import deque
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import psutil
-from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile
+from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
-from sqlalchemy import func
+from sqlalchemy import func, text
+from sqlalchemy.exc import IntegrityError
 
-from api.database import SessionLocal, init_db, ping as db_ping
+from api.database import IS_SQLITE, SessionLocal, init_db, ping as db_ping
 from api.models import AntifraudKB, HoneypotLog, ImageDetection, JudicialEvidence, VideoDetection
 from api.report_id import new_report_id, stable_report_id
 from modules.agent import honeypot_graph, rag_store
 from modules.agent.classify import infer_category
+# SSRF 校验复用 MCP 侧同一份实现：mcp_server 只依赖 api.report_id，不会与本模块形成循环 import
+from modules.mcp.mcp_server import _is_public_http_url
 from modules.vision import mediapipe_check as physical_module
 from modules.vision import image_forensics as image_module
 from modules.vision import rppg as rppg_module
@@ -233,18 +240,192 @@ app.add_middleware(
 )
 
 
+# ---------------------------------------------------------------------------
+# 安全基线：管理员令牌 / 安全响应头 / 进程内限流
+# ---------------------------------------------------------------------------
+
+_ADMIN_TOKEN_ENV = "POXIANG_ADMIN_TOKEN"
+
+
+def _require_admin(request: Request) -> None:
+    """高危写操作的可选令牌保护。
+
+    未设置 ``POXIANG_ADMIN_TOKEN`` 时放行（本地演示 / 默认测试模式）；
+    设置后必须带 ``X-Admin-Token`` 且用 ``compare_digest`` 比对，防时序侧信道。
+
+    令牌为空即放行是刻意保留的兼容行为：不破坏本地演示与现有单测；
+    生产部署**必须**设置该环境变量，否则 /kb/* 写接口对公网开放。
+    """
+    expected = (os.getenv(_ADMIN_TOKEN_ENV) or "").strip()
+    if not expected:
+        return
+    provided = (request.headers.get("X-Admin-Token") or "").strip()
+    # 必须比 bytes：compare_digest 对 str 只支持 ASCII，头里带中文会抛 TypeError（→ 500 而非 401）
+    if not provided or not hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8")):
+        raise HTTPException(status_code=401, detail="需要管理员令牌（X-Admin-Token）")
+
+
+def _warn_if_admin_open() -> None:
+    """生产环境未设令牌 = 高危写接口对公网开放，必须在启动日志里喊出来。
+
+    ``_require_admin`` 是 fail-open 的（为了不破坏本地演示），代价是「忘了配」
+    在运行时毫无痕迹。k8s 的 Secret 又是 ``optional: true``，少一个 key 就没保护，
+    所以这条启动告警是 fail-open 设计唯一的兜底。
+    """
+    if (os.getenv("POXIANG_ENV") or "").strip().lower() != "production":
+        return
+    if (os.getenv(_ADMIN_TOKEN_ENV) or "").strip():
+        return
+    logger.warning(
+        "POXIANG_ENV=production 但未设置 %s：/api/v1/kb/* 与 /api/v1/evidence/add 将对任何调用方开放",
+        _ADMIN_TOKEN_ENV,
+    )
+
+
+_warn_if_admin_open()
+
+
+def _apply_security_headers(response):
+    """统一注入基础安全响应头（正常响应与限流拒绝两条路径共用）。"""
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    return response
+
+
+_RATE_LOCK = threading.Lock()
+# 键为 "path:client_ip"，值为该键最近 60 秒内的命中时间戳（单调时钟）
+_RATE_HITS: Dict[str, deque] = {}
+# 严配额：每条上传/采集接口各 15 次/分钟（按端点计，不按 handler 归一）。
+# /liveness/analyze 是 /detect/video 的兼容别名，两条路由各自计数，
+# 因此同一 handler 的有效上限是 30/min —— 这是「每接口 15/min」的语义，
+# 不是账实不符。收紧要按 handler 归一化建键，属策略变更，别当 bug 顺手改。
+# 另：新增别名路由时必须同步加进这个元组，否则它会退化成 60/min 的宽配额。
+_RATE_UPLOAD_PATHS = (
+    "/api/v1/detect/video",
+    "/api/v1/liveness/analyze",
+    "/api/v1/detect/image",
+    "/api/v1/kb/web-harvest",
+)
+_RATE_UPLOAD_RPM = 15
+# _RATE_HITS 的键数天花板。触顶后新键并入 overflow 桶，内存有界且不重置已有配额。
+_RATE_MAX_KEYS = 5_000
+_RATE_OVERFLOW_KEY = "/api/__overflow__"
+
+# 证据链写入锁：保护「读尾节点 → 算哈希 → 写新节点」这段临界区。
+# **前提是 uvicorn --workers=1**：threading.Lock 只在单个解释器进程内有效，多 worker
+# 或多副本下每个进程各有一把，等于没有保护。跨进程/跨副本由 _EVIDENCE_ADVISORY_KEY
+# 对应的 PG advisory lock 兜底（SQLite 无对应能力，故 k8s 强制 --workers=1）。
+_EVIDENCE_LOCK = threading.Lock()
+# pg_advisory_xact_lock 的键，事务结束自动释放。取一个项目内唯一、不与业务语义耦合的常量。
+# 注意：单参数形式的 advisory lock 键空间是**整个数据库实例共享**的，
+# 同一实例上若别的服务也用了 5510329 会互相阻塞；本项目独占实例时可忽略这点。
+_EVIDENCE_ADVISORY_KEY = 5510329
+
+
+def _is_trusted_peer(host: str) -> bool:
+    """前置反代（同机 / 同集群内网）才会带可信的 X-Forwarded-For。
+
+    公网直连方自己塞 XFF 时 peer 是公网 IP，此处返回 False，
+    否则一个 ``curl -H "X-Forwarded-For: $RANDOM"`` 就能把限流彻底绕过。
+    """
+    try:
+        addr = ipaddress.ip_address((host or "").split("%")[0])
+    except ValueError:
+        return False
+    return addr.is_loopback or addr.is_private
+
+
+def _rate_limit_rpm() -> int:
+    """默认 60 次/分；``<=0`` 或测试环境关闭。
+
+    多副本生产部署时应由 Nginx/Ingress 或 Redis 承担分布式限流，
+    这里的进程内滑动窗口只防单实例被刷（键为 path+IP，多副本之间不共享计数）。
+    """
+    if os.getenv("PYTEST_CURRENT_TEST") or "pytest" in sys.modules:
+        return 0
+    try:
+        return int(os.getenv("POXIANG_RATE_LIMIT_RPM", "60"))
+    except ValueError:
+        return 60
+
+
+def _rate_limited(request: Request) -> bool:
+    """滑动窗口限流：同一 path + 客户端 IP 在 60 秒内超过配额即拒绝。
+
+    上传类路径（视频 / 图片 / 联网采集）单独走更严的 ``_RATE_UPLOAD_RPM``，
+    因为它们最耗 CPU 与带宽。
+
+    真实防刷应在 Ingress / Nginx 层做，这里是**进程内兜底**：单进程、无共享状态，
+    多副本之间各自计数。
+    """
+    rpm = _rate_limit_rpm()
+    if rpm <= 0:
+        return False
+    path = request.url.path
+    if not path.startswith("/api/"):
+        # 只对 API 限流：静态资源与 SPA 兜底不限流，也**不建键**。
+        # 否则 SPA catch-all 让任意伪路径都返回 200，等于给攻击者一个无界的键空间。
+        return False
+    limit = _RATE_UPLOAD_RPM if path in _RATE_UPLOAD_PATHS else rpm
+
+    # 反代/NAT 后 client.host 是同一个 ingress IP，直接用会把 60/min 变成全站总配额。
+    # 但只有可信 peer 才采信 XFF，防止头部伪造绕过：公网直连方自己塞 XFF 时
+    # peer 是公网 IP，_is_trusted_peer 返回 False，XFF 被忽略。
+    peer = request.client.host if request.client else "unknown"
+    # 取最后一跳：它由最近的反代追加，客户端无法控制。
+    # 取第一跳会被 `$proxy_add_x_forwarded_for`（追加式）的常见配置打穿 ——
+    # 客户端先塞一个伪造值就顶在最前面（`1.2.3.4, 203.0.113.9` 里前者是假的）。
+    # 多层 CDN 场景需在 Ingress 层清洗，那超出进程内限流的职责。
+    forwarded = (request.headers.get("x-forwarded-for") or "").rsplit(",", 1)[-1].strip()
+    client = forwarded if (forwarded and _is_trusted_peer(peer)) else peer
+
+    key = "{}:{}".format(path, client)
+    now = time.monotonic()
+    with _RATE_LOCK:
+        bucket = _RATE_HITS.get(key)
+        if bucket is None:
+            if len(_RATE_HITS) >= _RATE_MAX_KEYS:
+                # 键空间触顶：后续新键共用一个桶，既保内存有界，
+                # 也避免「灌伪路径清空字典 → 目标端点恢复满配额」的重置手法。
+                bucket = _RATE_HITS.setdefault(_RATE_OVERFLOW_KEY, deque())
+            else:
+                bucket = _RATE_HITS[key] = deque()
+        while bucket and now - bucket[0] > 60.0:
+            bucket.popleft()
+        if len(bucket) >= limit:
+            return True
+        bucket.append(now)
+    return False
+
+
 @app.middleware("http")
 async def add_process_time_header(request: Request, call_next):
     """给每个响应注入处理耗时，前端观测台与压测脚本可直接读取。"""
+    if _rate_limited(request):
+        rejection = JSONResponse(
+            status_code=429,
+            content={"detail": "请求过于频繁，请稍后再试"},
+            headers={"Retry-After": "60"},
+        )
+        # 本中间件注册在 CORSMiddleware 之后 → 位于更外层，短路返回的 429 不会经过 CORS，
+        # 跨域部署下前端只能看到一条 CORS 错误而读不到 detail。这里手动补上。
+        origin = request.headers.get("origin")
+        if origin:
+            rejection.headers["Access-Control-Allow-Origin"] = origin
+            rejection.headers["Vary"] = "Origin"
+        return _apply_security_headers(rejection)
     started = time.perf_counter()
     response = await call_next(request)
     response.headers["X-Process-Time"] = "{:.4f}".format(time.perf_counter() - started)
-    return response
+    return _apply_security_headers(response)
 
 
 @app.exception_handler(Exception)
 async def unhandled_exception_handler(request: Request, exc: Exception):
     """兜底异常：不把堆栈抛给调用方，返回统一结构。"""
+    # 对外只给异常类型；完整堆栈必须落日志，否则线上无从定位
+    logger.exception("未捕获异常 %s %s", request.method, request.url.path)
     return JSONResponse(
         status_code=500,
         content={
@@ -525,8 +706,8 @@ def _persist_detection(filename: str, payload: DetectResponse) -> None:
                 )
             )
             db.commit()
-    except Exception:
-        pass
+    except Exception:  # 落库失败不阻断主流程，但必须留痕
+        logger.exception("视频检测落库失败（filename=%s）", filename)
 
 
 def _persist_image(filename: str, result: Dict[str, Any]) -> None:
@@ -578,8 +759,8 @@ def _persist_image(filename: str, result: Dict[str, Any]) -> None:
                 )
             )
             db.commit()
-    except Exception:
-        pass
+    except Exception:  # 落库失败不阻断主流程，但必须留痕
+        logger.exception("图片检测落库失败（filename=%s）", filename)
 
 
 def _session_report(session_id: Optional[str]) -> tuple:
@@ -601,8 +782,8 @@ def _session_report(session_id: Optional[str]) -> tuple:
                 if row is not None and row.report_id:
                     created = row.created_at.replace(tzinfo=timezone.utc).astimezone(TZ8)
                     return row.report_id, created.strftime("%Y-%m-%d %H:%M:%S")
-        except Exception:
-            pass
+        except Exception:  # 查不到就退回新编号，但必须留痕
+            logger.exception("会话报告编号查询失败（session_id=%s）", sid)
     return new_report_id(), _now_text()
 
 
@@ -626,8 +807,8 @@ def _persist_honeypot(request: ChatRequest, response: ChatResponse) -> None:
                 )
             )
             db.commit()
-    except Exception:
-        pass
+    except Exception:  # 落库失败不阻断主流程，但必须留痕
+        logger.exception("蜜罐会话落库失败（session_id=%s）", request.session_id)
 
 
 def _build_pipeline(rppg_result, physical, physical_s, fusion_s, risk, verdict) -> List[PipelineStep]:
@@ -698,6 +879,24 @@ def _data_sufficiency(liveness, duration: float) -> Dict[str, Any]:
     return {"level": "insufficient" if reasons else "ok", "reasons": reasons}
 
 
+def _looks_like_image(data: bytes) -> bool:
+    """魔数校验：后缀名可随便改，内容是不是图片只能看文件头。
+
+    只做「是不是这四类图片」的判定，不做完整解码——完整解码交给 Pillow（见
+    ``modules/vision/image_forensics.py`` 里的 ``MAX_IMAGE_PIXELS`` 解压炸弹防护）。
+    空内容一律 False。
+    """
+    if data.startswith(b"\xff\xd8\xff"):  # JPEG
+        return True
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):  # PNG
+        return True
+    if data.startswith(b"BM"):  # BMP
+        return True
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":  # WEBP
+        return True
+    return False
+
+
 def _save_image_upload(upload: UploadFile) -> Path:
     suffix = Path(upload.filename or "").suffix.lower()
     if suffix not in IMAGE_SUFFIXES:
@@ -710,6 +909,9 @@ def _save_image_upload(upload: UploadFile) -> Path:
         payload = upload.file.read(MAX_IMAGE_BYTES + 1)
         if len(payload) > MAX_IMAGE_BYTES:
             raise HTTPException(status_code=413, detail="图片超过 20MB，请先压缩")
+        # 写盘前先验魔数：伪造后缀的任意文件不该被落到磁盘上再交给解码器
+        if not _looks_like_image(payload):
+            raise HTTPException(status_code=415, detail="文件内容不是有效的图片（魔数校验失败）")
         tmp.write_bytes(payload)
     except HTTPException:
         raise
@@ -980,6 +1182,14 @@ def list_image_samples() -> Dict[str, Any]:
 )
 async def honeypot_chat(payload: ChatRequest) -> ChatResponse:
     """调用 LangGraph 状态机：识别意图 → 检索话术 → 生成反制回复 → 提取涉诈情报。"""
+    # 校验必须放在 if payload.api_key 之外：base_url 只有同时传了 api_key 才会被真正使用，
+    # 但攻击者可以先不带 key 探测，或后续轮次再补 key —— 只要 base_url 非空就得先过 SSRF 闸门。
+    if payload.base_url:
+        # DNS 解析是阻塞调用，本函数是 async def，必须放线程池，否则卡死事件循环
+        ok, reason = await run_in_threadpool(_is_public_http_url, payload.base_url, True)
+        if not ok:
+            raise HTTPException(status_code=400, detail="非法的模型接口地址：{}".format(reason))
+
     config: Dict[str, Any] = {}
     if payload.api_key:
         config = {
@@ -1031,6 +1241,8 @@ async def honeypot_chat(payload: ChatRequest) -> ChatResponse:
     status_code=201,
     tags=["知识库"],
     summary="沉淀新套路至知识库",
+    # 高危写操作：设置 POXIANG_ADMIN_TOKEN 后必须带 X-Admin-Token（未设置则放行，见 _require_admin）
+    dependencies=[Depends(_require_admin)],
 )
 def kb_evolve(payload: KbEvolveRequest) -> KbEvolveResponse:
     """把新发现的诈骗话术写入当前进程的内存知识库，立即可被检索。"""
@@ -1372,46 +1584,90 @@ def evidence_list(limit: int = Query(50, ge=1, le=200)) -> Dict[str, Any]:
     return {"items": items, "total": total, "head_hash": head}
 
 
-@app.post("/api/v1/evidence/add", status_code=201, tags=["举证"], summary="固化一条证据")
-def evidence_add(payload: EvidenceAddRequest) -> Dict[str, Any]:
-    """服务端计算 SHA-256，保证链式哈希不依赖浏览器环境。"""
+def _evidence_add_once(payload: EvidenceAddRequest) -> Dict[str, Any]:
+    """追加一条证据（单次尝试）。并发保护三层，任一层命中都足以阻止链分叉：
+
+    1. 单进程（``--workers=1``）靠 ``_EVIDENCE_LOCK``；
+    2. 跨 worker / 跨副本靠 PostgreSQL 事务级 advisory lock；
+    3. 兜底靠 ``judicial_evidences.prev_hash`` 唯一约束 —— 前两层失效时，
+       后到的事务会撞 ``IntegrityError``，由 :func:`evidence_add` 重试。
+
+    为什么不能只用 ``SELECT ... FOR UPDATE`` 锁尾行：READ COMMITTED 下阻塞方拿到锁后
+    EvalPlanQual 只重判「被 UPDATE 过的行」，而追加场景里尾行从没被改过 → 仍然读到旧尾行
+    → 两条新记录指向同一个 ``prev_hash``，链静默分叉；表为空时更直接（无行可锁，都读 GENESIS）。
+    唯一约束是唯一能覆盖「还没插入的行」的机制。
+    """
     ts = datetime.now(timezone.utc)
-    with SessionLocal() as db:
-        last = db.query(JudicialEvidence).order_by(JudicialEvidence.id.desc()).first()
-        prev = last.hash if last else "GENESIS"
-        digest = hashlib.sha256(
-            "{}|{}|{}|{}|{}".format(prev, payload.kind, payload.content, payload.operator, ts.isoformat()).encode("utf-8")
-        ).hexdigest()
-        row = JudicialEvidence(
-            kind=payload.kind,
-            content=payload.content,
-            operator=payload.operator,
-            prev_hash=prev,
-            hash=digest,
-            created_at=ts.replace(tzinfo=None),
-        )
-        db.add(row)
-        db.commit()
-        db.refresh(row)
-        total = db.query(JudicialEvidence).count()
-        item = {
-            "id": row.id,
-            "index": row.id,
-            "kind": row.kind,
-            "content": row.content,
-            "operator": row.operator,
-            "prev": row.prev_hash,
-            "hash": row.hash,
-            "ts": row.created_at.isoformat() + "Z",
-            "date_tag": (row.created_at + timedelta(hours=8)).strftime("%Y%m%d"),
-        }
+    with _EVIDENCE_LOCK:
+        with SessionLocal() as db:
+            if not IS_SQLITE:
+                # 事务级锁：db.commit() 时自动释放，无需显式 unlock。
+                # 它的价值是**减少**冲突次数（让大多数请求一次成功），正确性由唯一约束保证。
+                db.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": _EVIDENCE_ADVISORY_KEY})
+            last = db.query(JudicialEvidence).order_by(JudicialEvidence.id.desc()).first()
+            prev = last.hash if last else "GENESIS"
+            digest = hashlib.sha256(
+                "{}|{}|{}|{}|{}".format(prev, payload.kind, payload.content, payload.operator, ts.isoformat()).encode("utf-8")
+            ).hexdigest()
+            row = JudicialEvidence(
+                kind=payload.kind,
+                content=payload.content,
+                operator=payload.operator,
+                prev_hash=prev,
+                hash=digest,
+                created_at=ts.replace(tzinfo=None),
+            )
+            db.add(row)
+            db.commit()
+            db.refresh(row)
+            total = db.query(JudicialEvidence).count()
+            item = {
+                "id": row.id,
+                "index": row.id,
+                "kind": row.kind,
+                "content": row.content,
+                "operator": row.operator,
+                "prev": row.prev_hash,
+                "hash": row.hash,
+                "ts": row.created_at.isoformat() + "Z",
+                "date_tag": (row.created_at + timedelta(hours=8)).strftime("%Y%m%d"),
+            }
     return {"item": item, "head_hash": digest, "total": total}
+
+
+@app.post(
+    "/api/v1/evidence/add",
+    status_code=201,
+    tags=["举证"],
+    summary="固化一条证据",
+    # 往司法证据链追加行比 /kb/clean 更敏感，同样受令牌保护（未配置令牌时放行）
+    dependencies=[Depends(_require_admin)],
+)
+def evidence_add(payload: EvidenceAddRequest) -> Dict[str, Any]:
+    """服务端计算 SHA-256；并发冲突由 prev_hash 唯一约束兜底后重试。
+
+    证据链是**追加**语义，两个并发请求读到同一个尾节点就会分叉。唯一约束把这种
+    竞争变成 ``IntegrityError``，这里重试 3 次（每次重新读尾、重新算哈希）即可收敛。
+    单进程内 ``_EVIDENCE_LOCK`` 已串行化，所以重试实际只在多进程/多副本下触发。
+    """
+    last_error: Optional[Exception] = None
+    for attempt in range(3):
+        try:
+            return _evidence_add_once(payload)
+        except IntegrityError as exc:  # 另一个进程抢先插了同一个 tail
+            last_error = exc
+            time.sleep(0.03 * (attempt + 1))
+    # 3 次都撞说明有持续竞争（或唯一索引建在了脏数据上），交给调用方决定是否重试
+    logger.error("证据链并发冲突，重试 3 次仍失败", exc_info=last_error)
+    raise HTTPException(status_code=409, detail="证据链写入冲突，请重试")
 
 
 @app.post(
     "/api/v1/kb/web-harvest",
     tags=["知识库"],
     summary="联网采集最新视频诈骗案例",
+    # 高危写操作（会打外网并写库）：设置 POXIANG_ADMIN_TOKEN 后必须带 X-Admin-Token
+    dependencies=[Depends(_require_admin)],
 )
 def kb_web_harvest(payload: WebHarvestRequest) -> Dict[str, Any]:
     """检索 → 结构化 → 去重入库 → 热更新 RAG。
@@ -1575,7 +1831,13 @@ def kb_cleaning_report() -> Dict[str, Any]:
     }
 
 
-@app.post("/api/v1/kb/clean", tags=["知识库"], summary="重新执行清洗")
+@app.post(
+    "/api/v1/kb/clean",
+    tags=["知识库"],
+    summary="重新执行清洗",
+    # 高危写操作（force=true 会清空重建知识库）：设置 POXIANG_ADMIN_TOKEN 后必须带 X-Admin-Token
+    dependencies=[Depends(_require_admin)],
+)
 def kb_clean(force: bool = Query(False, description="true 则清空重建")) -> Dict[str, Any]:
     seed_run = _seed_runner()
 

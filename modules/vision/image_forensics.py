@@ -19,6 +19,9 @@ import cv2
 import numpy as np
 from PIL import Image, ImageChops
 
+# 解压炸弹防护：超大图直接由 Pillow 抛错，而不是把内存打满
+Image.MAX_IMAGE_PIXELS = 40_000_000
+
 MAX_SIDE = 640
 ALLOWED_IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
 

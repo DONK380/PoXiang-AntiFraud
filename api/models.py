@@ -84,6 +84,10 @@ class JudicialEvidence(Base):
     kind: Mapped[str] = mapped_column(String(64), default="鉴伪结论")
     content: Mapped[str] = mapped_column(Text, default="")
     operator: Mapped[str] = mapped_column(String(64), default="analyst-01")
+    # prev_hash 的唯一性**只在** database._ensure_evidence_unique_prev() 里建
+    # （索引名 ux_judicial_evidences_prev_hash），这里刻意不写 unique=True：
+    # 两处都声明会在新库上建出两个同列唯一索引（内联 UNIQUE 约束 + 显式索引），
+    # 每次 INSERT 白维护一份，排障时两个名字还容易误判。单一事实来源，也和老库迁移逻辑一致。
     prev_hash: Mapped[str] = mapped_column(String(64), default="GENESIS")
     hash: Mapped[str] = mapped_column(String(64), unique=True, index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, index=True)

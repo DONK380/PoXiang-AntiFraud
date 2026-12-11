@@ -5,6 +5,9 @@
 #   API 文档：http://localhost:8080/docs
 #
 # 单角色：一个容器同时提供 Vue 静态站点与 FastAPI（同源，无跨域）
+#
+# 可选环境变量：
+#   POXIANG_ADMIN_TOKEN='...'   设置后 /kb/{clean,web-harvest,evolve} 需带 X-Admin-Token 头
 # ============================================================
 name: poxiang
 
@@ -33,6 +36,10 @@ services:
       OPENAI_MODEL: ${OPENAI_MODEL:-gpt-4o-mini}
       ALERT_WEBHOOK_URL: ${ALERT_WEBHOOK_URL:-}
       POXIANG_CORS_ORIGINS: ${POXIANG_CORS_ORIGINS:-*}
+      # 设置后 /api/v1/kb/{clean,web-harvest,evolve} 与 /evidence/add 需带 X-Admin-Token 头。
+      # 留空 = 不校验（仅适合本地演示）。
+      # 注意：这个变量必须在这里显式转发，否则宿主机 export 了也进不了容器。
+      POXIANG_ADMIN_TOKEN: ${POXIANG_ADMIN_TOKEN:-}
       # 未配置时自动降级到容器内 SQLite（data/poxiang.db）
       DATABASE_URL: ${DATABASE_URL:-}
       PORT: "7860"

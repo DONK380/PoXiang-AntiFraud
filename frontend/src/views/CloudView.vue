@@ -7,6 +7,25 @@ import { buildKeywords, buildScene, inferCategory, isDirty } from "../composable
 const route = useRoute();
 const router = useRouter();
 
+// 生产环境由运维在浏览器会话里写入 poxiang_admin_token（sessionStorage）；
+// 未配置令牌的后端会忽略这个头，本地演示不受影响。
+//
+// 用 sessionStorage 而非 localStorage：本页会渲染知识库话术、联网抓取的诈骗原文与
+// 上传文件名（都属外部内容），而这个令牌能调 /kb/clean?force=true 清库 —— 是管理凭据，
+// 不该在 XSS 场景下被长期读走。sessionStorage 关标签即失效，暴露窗口小得多。
+function adminHeaders() {
+  const token = (sessionStorage.getItem("poxiang_admin_token") || "").trim();
+  return token ? { "X-Admin-Token": token } : {};
+}
+
+// 401 说明后端配了令牌、但浏览器没带对。只回「需要管理员令牌」运维不知道 key 往哪写，
+// 所以把「该执行什么」直接拼进提示。非令牌类错误原样返回。
+function adminHint(message) {
+  const text = message || "";
+  if (!/管理员令牌|X-Admin-Token/.test(text)) return text;
+  return `${text} · 请在本页控制台执行 sessionStorage.setItem("poxiang_admin_token", "<令牌>") 后刷新`;
+}
+
 const health = ref(null);
 const latency = ref(null);
 const loading = ref(false);
@@ -126,7 +145,7 @@ async function runHarvest() {
   try {
     const res = await fetch("/api/v1/kb/web-harvest", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", ...adminHeaders() },
       body: JSON.stringify({
         query: harvestQuery.value.trim() || "AI换脸 视频诈骗",
         limit: 10,
@@ -158,7 +177,12 @@ async function runHarvest() {
     if (entriesOpen.value) await loadEntries(entriesSource.value);
   } catch (err) {
     harvestResult.value = null;
-    harvestMsg.value = "本次未抓到合格案例（抓取 0 条，均未通过筛选）· 采集接口暂不可用";
+    // 401 原来会被笼统显示成「未抓到合格案例」，看起来像抓取失败，实际是没带令牌
+    const hint = adminHint(err.message);
+    harvestMsg.value =
+      hint !== err.message
+        ? `采集失败：${hint}`
+        : "本次未抓到合格案例（抓取 0 条，均未通过筛选）· 采集接口暂不可用";
   } finally {
     harvesting.value = false;
   }
@@ -243,13 +267,16 @@ async function loadCleaning() {
 async function rerunClean(force) {
   cleaningBusy.value = true;
   try {
-    const res = await fetch(`/api/v1/kb/clean?force=${force ? "true" : "false"}`, { method: "POST" });
+    const res = await fetch(`/api/v1/kb/clean?force=${force ? "true" : "false"}`, {
+      method: "POST",
+      headers: adminHeaders()
+    });
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
     await loadCleaning();
     await refresh();
   } catch (err) {
-    cleaning.value = { error: err.message };
+    cleaning.value = { error: adminHint(err.message) };
   } finally {
     cleaningBusy.value = false;
   }
@@ -494,7 +521,7 @@ async function submitEvolve() {
     };
     const res2 = await fetch("/api/v1/kb/evolve", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", ...adminHeaders() },
       body: JSON.stringify(body)
     });
     const data = await res2.json();
@@ -510,7 +537,7 @@ async function submitEvolve() {
     searchQuery.value = scene;
     await doSearch();
   } catch (err) {
-    flywheelMsg.value = `沉淀失败：${err.message}`;
+    flywheelMsg.value = `沉淀失败：${adminHint(err.message)}`;
   } finally {
     evolving.value = false;
   }
